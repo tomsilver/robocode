@@ -16,6 +16,11 @@ import numpy as np
 from hydra.core.hydra_config import HydraConfig
 from omegaconf import DictConfig, OmegaConf
 
+from robocode.environments.embodiment_randomized import (
+    TEST_SPLIT,
+    TRAIN_SPLIT,
+    EmbodimentRandomizedEnv,
+)
 from robocode.environments.variable_count import VariableCountEnv
 from robocode.experiment_protocol import EXPERIMENT_ID_PATTERN, validate_eval_seed
 from robocode.primitives import build_primitives
@@ -25,6 +30,7 @@ from robocode.utils.episode import (
     run_per_instance_eval,
     save_video,
     summarize_by_count,
+    summarize_by_embodiment,
     summarize_count_regimes,
     summarize_determinism_replays,
     summarize_eval_episodes,
@@ -58,6 +64,88 @@ def generate_eval_seeds(eval_seed: int, num_eval_tasks: int) -> list[int]:
         raise ValueError("num_eval_tasks must be positive")
     task_rng = np.random.default_rng(eval_seed)
     return [int(task_rng.integers(0, 2**63)) for _ in range(num_eval_tasks)]
+
+
+def generate_seen_embodiment_eval_seeds(eval_seed: int, num_tasks: int) -> list[int]:
+    """Derive the episode suite replayed on training embodiments.
+
+    A separate stream from :func:`generate_eval_seeds`, so the seen-embodiment
+    episodes are not the held-out suite's scenes with the robot swapped.
+    """
+    if num_tasks <= 0:
+        raise ValueError("num_tasks must be positive")
+    task_rng = np.random.default_rng([eval_seed, 1])
+    return [int(task_rng.integers(0, 2**63)) for _ in range(num_tasks)]
+
+
+def evaluate_episodes(
+    env: Any,
+    approach: Any,
+    eval_seeds: list[int],
+    *,
+    max_steps: int,
+    timeout: float,
+    eval_counts: list[int] | None = None,
+    render: bool = False,
+    video_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Roll the frozen approach out over *eval_seeds*; one record per episode."""
+    num_eval = len(eval_seeds)
+    per_episode: list[dict[str, Any]] = []
+    for i, s in enumerate(eval_seeds):
+        logger.info("Evaluating episode %d/%d", i + 1, num_eval)
+        count = eval_counts[i] if eval_counts is not None else None
+        episode_max_steps = (
+            env.max_steps_for_count(count)
+            if count is not None and isinstance(env, VariableCountEnv)
+            else max_steps
+        )
+        try:
+            episode_result, frames, _ = run_episode_with_timeout(
+                env,
+                approach,
+                s,
+                episode_max_steps,
+                timeout=timeout,
+                render=render,
+                count=count,
+            )
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            # A loaded policy can raise on an unseen eval seed. It counts as
+            # unsolved, but there is no per-env worst-case return to charge it
+            # with, so it carries no reward or step count and is left out of
+            # those means rather than given an invented score.
+            logger.exception(
+                "Eval episode (seed %d) crashed; scored unsolved, and left out "
+                "of the reward and step means",
+                s,
+            )
+            episode_result = {
+                "total_reward": None,
+                "num_steps": None,
+                "solved": False,
+                "crashed": True,
+                "error": f"{type(exc).__name__}: {exc}",
+                **({"object_count": count} if count is not None else {}),
+            }
+            frames = []
+        if isinstance(env, EmbodimentRandomizedEnv):
+            # Timed-out and crashed episodes carry no info dict, and they are the
+            # ones a per-embodiment breakdown most needs to place.
+            episode_result.setdefault("embodiment", env.current_embodiment)
+            episode_result.setdefault("embodiment_split", env.embodiment_split)
+        per_episode.append(episode_result)
+        logger.info(
+            "Episode %d/%d: solved=%s, steps=%s",
+            i + 1,
+            num_eval,
+            episode_result["solved"],
+            episode_result["num_steps"],
+        )
+        if frames and video_dir is not None:
+            video_dir.mkdir(exist_ok=True)
+            save_video(frames, video_dir / f"episode_{i}.gif")
+    return per_episode
 
 
 def validate_eval_seed_isolation(cfg: DictConfig) -> None:
@@ -160,6 +248,60 @@ def run_determinism_check(
     }
 
 
+def run_embodiment_reporting(
+    env: EmbodimentRandomizedEnv[Any, Any],
+    approach: Any,
+    per_episode: list[dict[str, Any]],
+    *,
+    eval_seed: int,
+    num_seen_tasks: int,
+    max_steps: int,
+    timeout: float,
+) -> dict[str, Any]:
+    """Break the headline eval down by embodiment and compare to seen robots.
+
+    The headline ``solve_rate`` is over whichever split evaluation ran on (the
+    held-out pool when one is configured). With ``num_seen_tasks`` > 0 the frozen
+    approach is also rolled out on the training embodiments, on its own seed
+    stream, so the gap between robots it was developed against and robots it
+    never saw is read from one run.
+    """
+    eval_split = env.embodiment_split
+    report: dict[str, Any] = {
+        "eval_embodiment_split": eval_split,
+        "by_embodiment": summarize_by_embodiment(per_episode),
+    }
+    if eval_split != TEST_SPLIT or num_seen_tasks <= 0:
+        return report
+    env.set_embodiment_split(TRAIN_SPLIT)
+    try:
+        logger.info(
+            "Evaluating %d episodes on the training embodiments", num_seen_tasks
+        )
+        seen_episodes = evaluate_episodes(
+            env,
+            approach,
+            generate_seen_embodiment_eval_seeds(eval_seed, num_seen_tasks),
+            max_steps=max_steps,
+            timeout=timeout,
+        )
+    finally:
+        env.set_embodiment_split(eval_split)
+    seen_summary = summarize_eval_episodes(seen_episodes)
+    report["seen_embodiment_solve_rate"] = seen_summary["solve_rate"]
+    report["seen_embodiment_eval"] = {
+        **seen_summary,
+        "by_embodiment": summarize_by_embodiment(seen_episodes),
+        "per_episode": seen_episodes,
+    }
+    logger.info(
+        "Seen-embodiment solve rate: %.2f over %d episodes",
+        seen_summary["solve_rate"],
+        num_seen_tasks,
+    )
+    return report
+
+
 @hydra.main(version_base=None, config_path="conf", config_name="config")
 def _main(cfg: DictConfig) -> float:
     """Run a single experiment."""
@@ -250,6 +392,12 @@ def _main(cfg: DictConfig) -> float:
     # global agent budget seed by seed (no single train() step); generalized
     # approaches train once and are then rolled out for free over every seed.
     if approach.per_instance:
+        if isinstance(env, EmbodimentRandomizedEnv):
+            raise ValueError(
+                "embodiment-randomized environments are not supported for "
+                "per-instance approaches: the agent would develop against the "
+                "held-out embodiments it is scored on"
+            )
         eval_seeds = generate_eval_seeds(eval_seed, num_eval)
         if cfg.record_approach_history:
             raise ValueError(
@@ -277,6 +425,16 @@ def _main(cfg: DictConfig) -> float:
     else:
         approach.train()
 
+        # Synthesis saw the training embodiments only. Evaluation moves to the
+        # held-out pool, switched here on the host: the split is not a reset
+        # option, so the agent's environment server could never reach it.
+        if isinstance(env, EmbodimentRandomizedEnv) and env.has_test_embodiments:
+            env.set_embodiment_split(TEST_SPLIT)
+            logger.info(
+                "Evaluating on %d held-out embodiments",
+                env.num_embodiments(TEST_SPLIT),
+            )
+
         # Derive the held-out episode suite only after synthesis has finished.
         # The fixed master seed remains in the experimenter process and is never
         # placed in the agent's prompt, environment, command line, or sandbox.
@@ -303,59 +461,16 @@ def _main(cfg: DictConfig) -> float:
         logger.info(
             "Training complete; starting %d held-out evaluation episodes", num_eval
         )
-        render = cfg.render_videos
-        per_episode: list[dict[str, Any]] = []
-        for i, s in enumerate(eval_seeds):
-            logger.info("Evaluating episode %d/%d", i + 1, num_eval)
-            count = eval_counts[i] if eval_counts is not None else None
-            episode_max_steps = (
-                env.max_steps_for_count(count)
-                if count is not None and isinstance(env, VariableCountEnv)
-                else cfg.max_steps
-            )
-            try:
-                episode_result, frames, _ = run_episode_with_timeout(
-                    env,
-                    approach,
-                    s,
-                    episode_max_steps,
-                    timeout=cfg.eval_timeout,
-                    render=render,
-                    count=count,
-                )
-            except Exception as exc:  # pylint: disable=broad-exception-caught
-                # A loaded policy can raise on an unseen eval seed. It counts as
-                # unsolved, but there is no per-env worst-case return to charge it
-                # with, so it carries no reward or step count and is left out of
-                # those means rather than given an invented score.
-                logger.exception(
-                    "Eval episode (seed %d) crashed; scored unsolved, and left out "
-                    "of the reward and step means",
-                    s,
-                )
-                per_episode.append(
-                    {
-                        "total_reward": None,
-                        "num_steps": None,
-                        "solved": False,
-                        "crashed": True,
-                        "error": f"{type(exc).__name__}: {exc}",
-                        **({"object_count": count} if count is not None else {}),
-                    }
-                )
-                continue
-            per_episode.append(episode_result)
-            logger.info(
-                "Episode %d/%d: solved=%s, steps=%s",
-                i + 1,
-                num_eval,
-                episode_result["solved"],
-                episode_result["num_steps"],
-            )
-            if frames:
-                video_dir = output_dir / "videos"
-                video_dir.mkdir(exist_ok=True)
-                save_video(frames, video_dir / f"episode_{i}.gif")
+        per_episode = evaluate_episodes(
+            env,
+            approach,
+            eval_seeds,
+            max_steps=cfg.max_steps,
+            timeout=cfg.eval_timeout,
+            eval_counts=eval_counts,
+            render=cfg.render_videos,
+            video_dir=output_dir / "videos",
+        )
 
         # Crashed episodes count as unsolved but carry no reward or step count, so
         # the summary reports the two on different denominators and flags the run
@@ -409,6 +524,18 @@ def _main(cfg: DictConfig) -> float:
             "Determinism check: %.3f agreement over %d replayed episodes",
             results["determinism_check_agreement_rate"],
             results["determinism_check_num_episodes"],
+        )
+    if isinstance(env, EmbodimentRandomizedEnv):
+        results.update(
+            run_embodiment_reporting(
+                env,
+                approach,
+                results["per_episode"],
+                eval_seed=eval_seed,
+                num_seen_tasks=cfg.get("num_seen_embodiment_eval_tasks", 0),
+                max_steps=cfg.max_steps,
+                timeout=cfg.eval_timeout,
+            )
         )
     if isinstance(env, VariableCountEnv):
         count_regimes = summarize_count_regimes(results["by_count"], env.design_counts)

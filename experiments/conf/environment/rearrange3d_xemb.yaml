@@ -1,0 +1,13 @@
+# Rearrange3D (the two-object `next_to` variant of rearrange3d.yaml) with the robot
+# redrawn on every reset from xemb-vla's Gen3-design mobile population. Synthesis
+# draws from the train pool; evaluation runs on the disjoint test pool. Export both
+# with scripts/export_xemb_embodiments.py; relative paths resolve against the
+# repository root.
+_target_: robocode.environments.embodiment_randomized_tidybot3d_env.EmbodimentRandomizedTidyBot3DEnv
+env_id: kinder/Rearrange3D-o2-put_the_boxed_drink_and_the_can_next_to_the_bowl-v0
+train_embodiments_dir: assets/embodiments/xemb_gen3/train
+test_embodiments_dir: assets/embodiments/xemb_gen3/test
+scene_bg: false
+# How the robot descriptor gives link shapes: hulls (48 convex-hull vertices per
+# shape) or spheres (6 fitted spheres per shape; smaller, accurate to 1-2 cm).
+shape_model: hulls

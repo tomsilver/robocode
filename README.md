@@ -302,6 +302,7 @@ Keep the parent run and `impl0_response.txt` as provenance. If an older run lack
 ## Further documentation
 
 - [Black-box access and protocol](docs/blackbox.md)
+- [Embodiment randomization](docs/embodiment-randomization.md): robots redrawn per reset from xemb-vla pools, evaluated on held-out robots
 - [Apptainer network isolation](docs/apptainer-network-isolation.md) and [red-teaming](docs/apptainer-red-teaming.md)
 - [Advanced operations](docs/advanced-operations.md): tracker, Drive viewer, history, and older saved submissions
 - [Preliminary experiments and alternative configurations](docs/preliminary-experiments.md)

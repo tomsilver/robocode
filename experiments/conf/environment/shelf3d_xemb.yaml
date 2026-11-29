@@ -1,0 +1,15 @@
+# Dynamic Shelf3D (one cube from the floor onto the cupboard shelf, the task of
+# dynamicshelf3d_generalized.yaml) with the robot redrawn on every reset from
+# xemb-vla's Gen3-design mobile population. Only the one-cube variant is usable:
+# KinDER's two- and eight-cube Shelf3D tasks define no goal, so their episodes
+# can never end as solved. Uses the same pools as rearrange3d_xemb.yaml, whose
+# export-time reach screen targets the Rearrange3D table, not the floor or this
+# cupboard. Run with max_steps=800, the stock budget for one cube.
+_target_: robocode.environments.embodiment_randomized_tidybot3d_env.EmbodimentRandomizedTidyBot3DEnv
+env_id: kinder/Shelf3D-o1-v0
+train_embodiments_dir: assets/embodiments/xemb_gen3/train
+test_embodiments_dir: assets/embodiments/xemb_gen3/test
+scene_bg: false
+# How the robot descriptor gives link shapes: hulls (48 convex-hull vertices per
+# shape) or spheres (6 fitted spheres per shape; smaller, accurate to 1-2 cm).
+shape_model: hulls

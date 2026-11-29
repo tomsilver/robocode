@@ -20,6 +20,10 @@ eval_timeout: 60
 # Replay this many eval episodes twice and record the agreement rate, so a policy
 # that budgets its search on wall clock is visible in the run. 0 disables.
 determinism_check_num_episodes: 10
+# Embodiment-randomized environments only: after the held-out-embodiment eval,
+# also roll the frozen approach out for this many episodes on the training
+# embodiments and report it as seen_embodiment_solve_rate. 0 disables.
+num_seen_embodiment_eval_tasks: 0
 render_videos: false
 record_approach_history: false
 mcp_tools:

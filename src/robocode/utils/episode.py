@@ -231,6 +231,9 @@ def run_episode(
     metrics.update(clock.metrics())
     if "object_count" in info:
         metrics["object_count"] = info["object_count"]
+    for key in ("embodiment", "embodiment_split"):
+        if key in info:
+            metrics[key] = info[key]
     return metrics, frames, state
 
 
@@ -601,6 +604,29 @@ def summarize_by_count(
     largest_all = max(fully_solved) if fully_solved else None
     largest_any = max(solved_counts) if solved_counts else None
     return by_count, largest_all, largest_any
+
+
+def summarize_by_embodiment(
+    per_episode: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """Break results down by the robot embodiment each episode ran on.
+
+    Uses every episode that names its embodiment, so crashed and timed-out episodes
+    count as failures for their robot.
+    """
+    buckets: dict[int, list[bool]] = {}
+    for episode in per_episode:
+        embodiment = episode.get("embodiment")
+        if embodiment is not None:
+            buckets.setdefault(int(embodiment), []).append(bool(episode["solved"]))
+    return {
+        embodiment: {
+            "n": len(solved),
+            "n_solved": sum(solved),
+            "solve_rate": sum(solved) / len(solved),
+        }
+        for embodiment, solved in sorted(buckets.items())
+    }
 
 
 def summarize_count_regimes(

@@ -1,0 +1,13 @@
+# SweepIntoDrawer3D (sweep five cubes off the kitchen island into its open
+# drawer, the task of sweepintodrawer3d.yaml) with the robot redrawn on every
+# reset from xemb-vla's Gen3-design mobile population. Uses the same pools as
+# rearrange3d_xemb.yaml, whose export-time reach screen targets the Rearrange3D
+# table, not this island or drawer.
+_target_: robocode.environments.embodiment_randomized_tidybot3d_env.EmbodimentRandomizedTidyBot3DEnv
+env_id: kinder/SweepIntoDrawer3D-o5-v0
+train_embodiments_dir: assets/embodiments/xemb_gen3/train
+test_embodiments_dir: assets/embodiments/xemb_gen3/test
+scene_bg: false
+# How the robot descriptor gives link shapes: hulls (48 convex-hull vertices per
+# shape) or spheres (6 fitted spheres per shape; smaller, accurate to 1-2 cm).
+shape_model: hulls

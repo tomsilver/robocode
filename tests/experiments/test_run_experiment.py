@@ -18,6 +18,13 @@ from gymnasium import Env
 from gymnasium.spaces import Box
 from omegaconf import OmegaConf
 
+from robocode.environments.embodiment_randomized import (
+    TEST_SPLIT,
+    TRAIN_SPLIT,
+    EmbodimentRandomizedEnv,
+)
+from robocode.utils.episode import summarize_by_embodiment, summarize_eval_episodes
+
 _MODULE_PATH = Path(__file__).resolve().parents[2] / "experiments" / "run_experiment.py"
 _SPEC = importlib.util.spec_from_file_location("run_experiment", _MODULE_PATH)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -124,9 +131,9 @@ class _CrashOnSecondResetApproach:
 class _SharedCounterApproach:
     """Length varies across resets through a fork-shared multiprocessing counter.
 
-    Each forked worker inherits the counter's current value, and the worker-side
-    reset bumps it, so the parent-side counter advance between replays makes the
-    two replays take deliberately different step counts without randomness.
+    Each forked worker inherits the counter's current value, and the worker-side reset
+    bumps it, so the parent-side counter advance between replays makes the two replays
+    take deliberately different step counts without randomness.
     """
 
     def __init__(self, counter: "Synchronized[int]") -> None:
@@ -146,6 +153,63 @@ class _SharedCounterApproach:
     def update(self, state: Any, reward: float, done: bool, info: Any) -> None:
         """Record the outcome, matching the BaseApproach interface."""
         del state, reward, done, info
+
+
+class _EmbodimentEnv(EmbodimentRandomizedEnv[Any, Any]):
+    """An embodiment-randomized env whose robots differ only in step size.
+
+    A train robot advances by a full unit per step and a test robot by its index-
+    dependent fraction, so an approach that always acts with 1.0 solves every train
+    robot in one step and only test robot 0 within two.
+    """
+
+    def __init__(self) -> None:
+        self.observation_space = Box(0.0, 10.0, shape=(1,), dtype=np.float32)
+        self.action_space = Box(0.0, 1.0, shape=(1,), dtype=np.float32)
+        self._split = TRAIN_SPLIT
+        self._index: int | None = None
+        self._pos = 0.0
+        self.resets: list[tuple[str, int, int]] = []
+
+    @property
+    def embodiment_split(self) -> str:
+        return self._split
+
+    @property
+    def current_embodiment(self) -> int | None:
+        return self._index
+
+    @property
+    def has_test_embodiments(self) -> bool:
+        return True
+
+    def set_embodiment_split(self, split: str) -> None:
+        self._split = split
+
+    def num_embodiments(self, split: str) -> int:
+        return 3 if split == TRAIN_SPLIT else 2
+
+    def _info(self) -> dict[str, Any]:
+        return {"embodiment": self._index, "embodiment_split": self._split}
+
+    def reset(self, *, seed: Any = None, options: Any = None) -> Any:
+        self._index = int(seed) % self.num_embodiments(self._split)
+        self._pos = 0.0
+        self.resets.append((self._split, self._index, int(seed)))
+        return np.array([self._pos], dtype=np.float32), self._info()
+
+    def step(self, action: Any) -> Any:
+        assert self._index is not None
+        gain = 1.0 if self._split == TRAIN_SPLIT else 0.5 / (1 + 9 * self._index)
+        self._pos += gain * float(np.asarray(action).item())
+        obs = np.array([self._pos], dtype=np.float32)
+        return obs, 0.0, self._pos >= 1.0, False, self._info()
+
+    def get_state(self) -> Any:
+        return self._pos
+
+    def set_state(self, state: Any) -> None:
+        self._pos = float(state)
 
 
 @pytest.fixture(autouse=True)
@@ -379,3 +443,69 @@ def test_determinism_check_covers_forked_path(monkeypatch: pytest.MonkeyPatch) -
     assert first["num_steps"] != first["replay2_num_steps"]
     assert first["agrees"] is False
     assert result["determinism_check_agreement_rate"] == 0.0
+
+
+def test_evaluate_episodes_records_the_embodiment() -> None:
+    """Each episode record names the robot it ran on, solved or not."""
+    env = _EmbodimentEnv()
+    env.set_embodiment_split(TEST_SPLIT)
+    per_episode = run_experiment.evaluate_episodes(
+        env, _FixedActionApproach(1.0), [0, 1, 2, 3], max_steps=2, timeout=30
+    )
+    assert [e["embodiment"] for e in per_episode] == [0, 1, 0, 1]
+    assert {e["embodiment_split"] for e in per_episode} == {TEST_SPLIT}
+    assert [e["solved"] for e in per_episode] == [True, False, True, False]
+    assert summarize_by_embodiment(per_episode) == {
+        0: {"n": 2, "n_solved": 2, "solve_rate": 1.0},
+        1: {"n": 2, "n_solved": 0, "solve_rate": 0.0},
+    }
+
+
+def test_embodiment_reporting_compares_seen_and_unseen_robots() -> None:
+    """The seen-embodiment pass runs on the train split and restores the test split."""
+    env = _EmbodimentEnv()
+    approach = _FixedActionApproach(1.0)
+    env.set_embodiment_split(TEST_SPLIT)
+    per_episode = run_experiment.evaluate_episodes(
+        env, approach, [0, 1, 2, 3], max_steps=2, timeout=30
+    )
+    assert summarize_eval_episodes(per_episode)["solve_rate"] == 0.5
+    env.resets.clear()
+
+    report = run_experiment.run_embodiment_reporting(
+        env,
+        approach,
+        per_episode,
+        eval_seed=918273645,
+        num_seen_tasks=6,
+        max_steps=2,
+        timeout=30,
+    )
+    assert report["eval_embodiment_split"] == TEST_SPLIT
+    assert report["by_embodiment"][1]["solve_rate"] == 0.0
+    assert report["seen_embodiment_solve_rate"] == 1.0
+    assert report["seen_embodiment_eval"]["num_eval_tasks"] == 6
+    assert env.embodiment_split == TEST_SPLIT
+    assert {split for split, _, _ in env.resets} == {TRAIN_SPLIT}
+    seen_seeds = [seed for _, _, seed in env.resets]
+    assert seen_seeds == run_experiment.generate_seen_embodiment_eval_seeds(
+        918273645, 6
+    )
+    assert not set(seen_seeds) & set(run_experiment.generate_eval_seeds(918273645, 6))
+
+
+def test_embodiment_reporting_skips_the_seen_pass_when_disabled() -> None:
+    """Without seen-embodiment tasks only the breakdown is reported."""
+    env = _EmbodimentEnv()
+    env.set_embodiment_split(TEST_SPLIT)
+    report = run_experiment.run_embodiment_reporting(
+        env,
+        _FixedActionApproach(1.0),
+        [{"solved": True, "embodiment": 0}],
+        eval_seed=1,
+        num_seen_tasks=0,
+        max_steps=2,
+        timeout=30,
+    )
+    assert set(report) == {"eval_embodiment_split", "by_embodiment"}
+    assert not env.resets
