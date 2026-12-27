@@ -2,24 +2,29 @@
 
 import copy
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Hashable, Iterator
 from dataclasses import dataclass
 
+import numpy as np
+
 from .grid_engine import GridSearch
+from .policy_domains import physical_observation
+from .policy_grid_coordinates import AffineGrid, boundary_rules, grid_coordinate_rule
+from .policy_grid_coordinates import returned_path_rule as returned_path_rule
 from .policy_grounding import (
     EVALUATION_ERRORS,
     ActionModel,
+    AmbiguousProjection,
+    GoalNodes,
     PhysicalState,
+    PointGoalInput,
     Trajectory,
     check_environment,
-    score_execution,
 )
 from .policy_rrt import RrtExplanation, RrtReplay
 from .policy_rrt_grounding import (
     RRT_RULES,
     ConfigurationChart,
-    NoTreeConnection,
-    RrtOutput,
     admitted_edges,
     configuration,
     rrt_model,
@@ -27,111 +32,49 @@ from .policy_rrt_grounding import (
     witness_routes,
 )
 from .policy_runner import action_tuple
-from .policy_task_execution import controller_output, paired_rollout
 from .policy_verify import GridExplanation
 
-PROTOCOL = "paired-task-success-v3"
+PROTOCOL = "weak-action-witness-v2"
+GRID_PROBE_STARTS = 3
 
 
-@dataclass(frozen=True)
-class AffineGrid:
-    """World coordinates of cell (0,0) and the two cell-to-world basis vectors."""
-
-    origin: tuple
-    axes: tuple
-
-    def __post_init__(self) -> None:
-        # Canonicalize JSON lists so a loaded chart can key shared replays.
-        object.__setattr__(self, "origin", tuple(self.origin))
-        object.__setattr__(self, "axes", tuple(tuple(axis) for axis in self.axes))
-        if len(self.axes) != 2 or not all(
-            len(p) == 2 and all(math.isfinite(x) for x in p)
-            for p in (self.origin, *self.axes)
-        ):
-            raise ValueError("A grid projection needs three finite planar vectors")
-        if self.determinant == 0:
-            raise ValueError("Grid axes must be independent")
-
-    @property
-    def determinant(self) -> float:
-        """Signed area of one grid cell."""
-        (a, b), (c, d) = self.axes
-        return a * d - b * c
-
-    def coordinates(self, point: Sequence) -> tuple[float, float]:
-        """Invert the chart, preserving continuous configuration coordinates."""
-        (a, b), (c, d) = self.axes
-        x, y = point[0] - self.origin[0], point[1] - self.origin[1]
-        if b == 0 and c == 0:
-            return x / a, y / d
-        return (d * x - c * y) / self.determinant, (a * y - b * x) / self.determinant
-
-    def project(self, point: Sequence) -> tuple[int, int]:
-        """The nearest integer in each grid coordinate."""
-        i, j = self.coordinates(point)
-        return round(i), round(j)
-
-    def point(self, i: float, j: float) -> tuple:
-        """Map a grid cell or continuous planar configuration to world coordinates."""
-        return tuple(
-            self.origin[k] + i * self.axes[0][k] + j * self.axes[1][k] for k in (0, 1)
-        )
-
-
-def _chart(function: Callable) -> AffineGrid | None:
-    cells = ((0, 0), (1, 0), (0, 1), (1, 1), (2, 1), (1, 2))
-    try:
-        origin, *points = (function(cell) for cell in cells)
-        if not all(
-            isinstance(p, (tuple, list)) and len(p) == 2 for p in (origin, *points)
-        ):
-            return None
-        axes = tuple(tuple(p[k] - origin[k] for k in (0, 1)) for p in points[:2])
-        chart = AffineGrid(tuple(origin), axes)
-        if all(
-            math.dist(chart.point(*cell), p) < 1e-7
-            for cell, p in zip(cells[1:], points)
-        ):
-            return chart
-    except EVALUATION_ERRORS:
-        return None
-    return None
-
-
-def _infer_grid(names: list, runs: list) -> dict:
-    charts: list[tuple[AffineGrid, str]] = []
-    for name in names:
-        fits = [_chart(run.capture.callables[name]) for run in runs]
-        first = fits[0]
-        if first is None or any(
-            chart is None
-            or any(
-                math.dist(chart.point(*cell), first.point(*cell)) > 1e-7
-                for cell in ((0, 0), (1, 0), (0, 1))
-            )
-            for chart in fits[1:]
-        ):
-            continue
-        if not any(first == existing for existing, _ in charts):
-            charts.append((first, name))
-    if len(charts) == 1:
-        chart, name = charts[0]
-        return {
-            "kind": "affine-grid",
-            "origin": chart.origin,
-            "axes": chart.axes,
-            "readout": name,
-        }
+def grounding_domain(domain) -> dict:
+    """Freeze which form of the task goal the simulator supplies."""
+    has_target = callable(getattr(domain, "task_target_point", None))
     return {
-        "kind": "unavailable",
-        "reason": "ambiguous_projection" if charts else "missing_projection",
+        **domain.describe(),
+        "check2_goal": "target_point" if has_target else "predicate",
     }
+
+
+def _check_model_projection(chart, observed, name, sites) -> dict | None:
+    """Compare this invocation's observations against the frozen map, without fitting."""
+    if observed is None:
+        return {"status": "unresolved", "reason": "missing_model_readout"}
+    samples = [observed[name, site] for site in sites if (name, site) in observed]
+    if not samples:
+        # A run can stop before it queries its model. A different conversion
+        # actually observed in that predicate needs its own binding.
+        if any(selector == name and pairs for (selector, _), pairs in observed.items()):
+            return {"status": "unresolved", "reason": "missing_model_readout"}
+        return None
+    if any(sample is None for sample in samples):
+        return {"status": "rejected", "reason": "model_projection_mismatch"}
+    try:
+        mismatch = chart.disagreement(
+            pair for sample in samples for pair in sample.items()
+        )
+    except EVALUATION_ERRORS:
+        return {"status": "unresolved", "reason": "invalid_model_readout"}
+    if mismatch:
+        return {"status": "rejected", "reason": "model_projection_mismatch", **mismatch}
+    return None
 
 
 def _physical_chart(rule: dict) -> AffineGrid | ConfigurationChart:
     if rule["kind"] == "configuration-rrt":
         return ConfigurationChart(rule["dimensions"])
-    return AffineGrid(rule["origin"], rule["axes"])
+    return AffineGrid.from_rule(rule)
 
 
 def validate_rule(rule: dict) -> None:
@@ -139,6 +82,39 @@ def validate_rule(rule: dict) -> None:
     kind = rule.get("kind")
     if kind == "affine-grid" or kind in RRT_RULES:
         _physical_chart(rule)
+        if "model_readouts" in rule:
+            bindings = rule["model_readouts"]
+            if (
+                kind != "affine-grid"
+                or not isinstance(bindings, dict)
+                or not bindings
+                or not all(
+                    isinstance(name, str)
+                    and name
+                    and isinstance(sites, list)
+                    and sites
+                    and all(isinstance(s, str) and s for s in sites)
+                    for name, sites in bindings.items()
+                )
+            ):
+                raise ValueError(
+                    "A model readout needs a predicate selector and a conversion site"
+                )
+        if "returned_path_readout" in rule and (
+            kind != "affine-grid"
+            or not isinstance(rule["returned_path_readout"], str)
+            or not rule["returned_path_readout"]
+        ):
+            raise ValueError("A returned grid path needs a named conversion site")
+        if "returned_path_attributes" in rule:
+            names = rule["returned_path_attributes"]
+            if (
+                "returned_path_readout" not in rule
+                or not isinstance(names, list)
+                or not names
+                or not all(isinstance(n, str) and n for n in names)
+            ):
+                raise ValueError("A returned grid path needs named waypoint attributes")
         if "start_tree" in rule and (
             kind not in RRT_RULES
             or not isinstance(rule["start_tree"], int)
@@ -157,7 +133,13 @@ def validate_rule(rule: dict) -> None:
 
 
 def site_groundings(
-    program, domain, parts: dict, runs: dict, declared: dict | None
+    program,
+    domain,
+    parts: dict,
+    runs: dict,
+    declared: dict | None,
+    returned_projections: dict,
+    inputs: dict,
 ) -> dict:
     """Propose interpretations on development. An empty declaration disables Check 2."""
     if declared == {}:
@@ -168,14 +150,18 @@ def site_groundings(
     for rule in rules.values():
         validate_rule(rule)
     for site, part in parts.items():
-        if site in rules or part["status"] != "search":
+        if part["status"] != "search":
             continue
+        rule = rules.get(site)
         propose = getattr(domain, "propose_grounding", None)
-        rule = propose(part["explanations"], runs[site]) if propose else None
+        if rule is None and propose is not None:
+            rule = propose(part["explanations"], runs[site])
         if rule is None:
             explanations = part["explanations"]
             if isinstance(explanations[0], GridExplanation):
-                rule = _infer_grid(part["readouts"], runs[site])
+                rule = grid_coordinate_rule(
+                    explanations, runs[site], returned_projections[site]
+                )
             elif any(_planar_rrt(e) for e in explanations):
                 rule = {
                     "kind": "planar-rrt",
@@ -184,6 +170,14 @@ def site_groundings(
                 }
             else:
                 rule = {"kind": "unavailable", "reason": "missing_action_model"}
+        if rule["kind"] == "affine-grid" and "boundary" not in rule:
+            grids = [e for e in part["explanations"] if isinstance(e, GridExplanation)]
+            edges = (
+                boundary_rules(AffineGrid.from_rule(rule), grids, inputs.get(site, ()))
+                if grids
+                else {"boundary": ("unknown", "unknown")}
+            )
+            rule = {**rule, **edges}
         validate_rule(rule)
         rules[site] = rule
     return rules
@@ -218,7 +212,7 @@ def _start_side(
 
 
 def _grid_model(engine: GridSearch, rule: dict) -> ActionModel:
-    chart = AffineGrid(rule["origin"], rule["axes"])
+    chart = AffineGrid.from_rule(rule)
 
     def permits(action, source, target) -> bool:
         di, dj = action
@@ -228,14 +222,32 @@ def _grid_model(engine: GridSearch, rule: dict) -> ActionModel:
             and engine.allows_move(source, di, dj)
         )
 
+    def target(action, source) -> tuple:
+        dest = (source[0] + action[0], source[1] + action[1])
+        return dest, chart.point(*dest)
+
     return ActionModel(
         engine.root,
         chart.project,
-        None,
+        GoalNodes([engine.goal]) if engine.spec.goal_timing != "none" else None,
         engine.spec.offsets,
         permits,
         predecessors=lambda action, dest: [(dest[0] - action[0], dest[1] - action[1])],
+        witness_target=target,
     )
+
+
+@dataclass
+class WitnessRequest:
+    """A surviving interpretation and its individual simulator obligations."""
+
+    model: ActionModel
+    entry: PhysicalState
+    record: dict
+    tree: RrtReplay | None = None
+    chart: AffineGrid | ConfigurationChart | None = None
+    start_tree: int = 0
+    call_index: int = 0
 
 
 class EpisodeGrounding:
@@ -250,19 +262,37 @@ class EpisodeGrounding:
         self.entry: PhysicalState | None = None
         self.input_error = ""
         self.probe_errors: list[str] = []
-        self.pending: dict = {}
+        self.eligible: dict[str, set[str]] = {}
+        self.pending_witnesses: list[WitnessRequest] = []
 
     def measure(self, state) -> PhysicalState:
         """Both readouts refer to the current simulator state, before the next step."""
-        read = (
-            getattr(self.domain, "grounding_observation", None) or self.domain.robot_xy
-        )
-        return PhysicalState(copy.deepcopy(read(state)), self.domain.task_goal(state))
+        observation = copy.deepcopy(physical_observation(self.domain, state))
+        try:
+            return PhysicalState(observation, self.domain.task_goal(state))
+        except EVALUATION_ERRORS:
+            return PhysicalState(observation, None)
 
     def capture_input(self, state) -> None:
-        """Record the actual input and native goal before the policy runs."""
+        """Capture the root and any explicit task point before the policy runs."""
         try:
-            self.entry = self.measure(state)
+            entry = self.measure(state)
+            read_target = getattr(self.domain, "task_target_point", None)
+            if callable(read_target):
+                try:
+                    point = tuple(read_target(state))
+                    if not point or not all(
+                        isinstance(x, int) or math.isfinite(x) for x in point
+                    ):
+                        raise ValueError("A task target needs finite coordinates")
+                    target = tuple(
+                        int(x) if isinstance(x, (int, np.integer)) else float(x)
+                        for x in point
+                    )
+                except EVALUATION_ERRORS:
+                    target = None
+                entry = PointGoalInput(entry.observation, entry.goal, target)
+            self.entry = entry
             self.input_error = ""
         except EVALUATION_ERRORS as exc:
             self.entry = None
@@ -279,6 +309,11 @@ class EpisodeGrounding:
             return
         if action is not None:
             self.controls.append(action)
+
+    def _probe_reset(self, case: tuple, token: object) -> object:
+        if token is None:
+            return self.domain.reset(case)[0]
+        return self.domain.reset_witness(case, token)[0]
 
     def collect(self, case: tuple, parts: dict) -> None:
         """Execute optional domain proposals; every accepted edge is a simulator step.
@@ -305,11 +340,7 @@ class EpisodeGrounding:
         try:
             for index, (start, controls) in enumerate(proposals(case, interpretations)):
                 try:
-                    state, _ = (
-                        self.domain.reset(case)
-                        if start is None
-                        else self.domain.reset_witness(case, start)
-                    )
+                    state = self._probe_reset(case, start)
                     states = [self.measure(state)]
                 except EVALUATION_ERRORS as exc:
                     self.probe_errors.append(f"probe {index}: {exc}")
@@ -345,181 +376,185 @@ class EpisodeGrounding:
             "attributed_policy_work": 0,
         }
 
-    def schedule(
-        self, part, call, run, state, after, survivors, results, development
-    ) -> None:
-        """One physical replay per distinct plan presented at the same invocation."""
-        grounding = part["grounding"]
-        rule = grounding["rule"]
-        chart = (
-            _physical_chart(rule)
-            if rule["kind"] == "affine-grid" or rule["kind"] in RRT_RULES
-            else None
-        )
-        for identifier, pair in survivors.items():
-            record = results[identifier]
-            if record.get("reason") != "missing_plan_execution":
-                continue
-            try:
-                output = controller_output(
-                    self.domain,
-                    part,
-                    call,
-                    run,
-                    state,
-                    after,
-                    pair,
-                    development,
-                    chart,
-                )
-                if output is None:
-                    explanation, _ = pair
-                    if rule["kind"] in RRT_RULES:
-                        if identifier not in grounding.get("proposals", {}):
-                            record["reason"] = "rrt_proposal_unavailable"
-                        elif explanation.spec.trees == 2 and pair[1].meeting is None:
-                            record["reason"] = "rrt_connection_unavailable"
-                        else:
-                            record["reason"] = "rrt_route_unavailable"
-                        continue
-                    record["reason"] = (
-                        "selection_readout_unavailable"
-                        if rule["kind"] == "affine-grid"
-                        and isinstance(explanation, GridExplanation)
-                        and explanation.spec.goal_timing == "none"
-                        else "missing_executable_plan"
-                    )
-                    continue
-                # RRT replays validate the freshly written route on their own trees.
-                observed = (
-                    None
-                    if isinstance(output, RrtOutput)
-                    else (
-                        call.plans_after[output.attribute]
-                        if output.attribute is not None
-                        else call.action
-                    )
-                )
-                location = (call.index, run.site, run.ordinal)
-                _, _, records = self.pending.setdefault(
-                    (location, output), (observed, state, [])
-                )
-                records.append(record)
-            except EVALUATION_ERRORS as exc:
-                record.update(reason="plan_readout_unavailable", error=str(exc))
-
-    def finish_executions(self, program, case) -> None:
-        """Use the ordinary episode as control. Each replacement gets a fresh reset."""
-        for (location, output), (observed, state, records) in self.pending.items():
-            regenerated: list[tuple[RrtReplay, Trajectory]] = []
-            last = self.states[-1]
-            execution: dict = {
-                "ordinary": {
-                    "solved": last.goal,
-                    "steps": len(self.controls),
-                    "observation": last.observation,
-                }
+    def finish_witnesses(self, case, parts) -> None:
+        """Share legal simulator trajectories across surviving interpretations."""
+        if not self.eligible:
+            return
+        eligible = {
+            site: {
+                **parts[site],
+                "explanations": [
+                    e for e in parts[site]["explanations"] if e.identifier in ids
+                ],
             }
+            for site, ids in self.eligible.items()
+        }
+        self.collect(case, eligible)
+        attempted: set = set()
+        checked = []
+        for request in self.pending_witnesses:
             try:
-                execution.update(
-                    paired_rollout(
-                        program,
-                        self.domain,
-                        case,
-                        location,
-                        output,
-                        observed,
-                        state,
-                        self.controls,
-                        self.measure,
-                        on_rrt_replay=regenerated.append,
-                    )
-                )
-            except NoTreeConnection as exc:
-                execution.update(reason="rrt_connection_unavailable", error=str(exc))
-            except EVALUATION_ERRORS as exc:
-                execution.update(reason="plan_execution_unavailable", error=str(exc))
-            if regenerated:
-                ((tree, path),) = regenerated
-                entry = PhysicalState(**records[0]["root"]["physical"])
-                try:
-                    evidence = self._rrt_witness(
-                        output, tree, path, entry, case, location, execution
-                    )
-                    for witness in evidence["witnesses"]:
-                        side, parent, child = next(
-                            (t, p, c)
-                            for t, p, c, a, b in admitted_edges(tree, output.start_tree)
-                            if witness["abstract_endpoints"] == [a, b]
+                model, entry = request.model, request.entry
+                evidence = check_environment(model, entry, self.paths)
+                if evidence.get("missing_actions") and callable(
+                    getattr(self.domain, "witness_control_to", None)
+                ):
+                    if model.witness_target:
+                        evidence = self._missing_witnesses(
+                            model, entry, case, evidence, attempted
                         )
-                        witness["candidate_edge"] = {
-                            "parent_index": parent,
-                            "child_index": child,
-                        }
-                        if tree.spec.trees == 2:
-                            witness["candidate_edge"].update(
-                                tree=side,
-                                direction=(
-                                    "parent_to_child"
-                                    if side == output.start_tree
-                                    else "child_to_parent"
-                                ),
-                            )
-                except EVALUATION_ERRORS as exc:
-                    evidence = {
-                        **records[0],
-                        "status": "unresolved",
-                        "reason": "grounding_evaluation",
-                        "error": str(exc),
-                        "task_execution": execution,
-                    }
-                for record in records:
-                    record.clear()
-                    record.update(evidence)
-            else:
-                for record in records:
-                    score_execution(record, execution)
-        self.pending.clear()
+                    elif request.tree is not None:
+                        evidence = self._steer_witness(
+                            request, case, evidence, attempted
+                        )
+                checked.append((request, evidence, len(self.paths)))
+            except EVALUATION_ERRORS as exc:
+                request.record.update(
+                    status="unresolved", reason="grounding_evaluation", error=str(exc)
+                )
+        for request, evidence, count in checked:
+            # Even a later probe for a different action can expose a goal mismatch.
+            if count != len(self.paths):
+                evidence = check_environment(request.model, request.entry, self.paths)
+            if request.tree is not None and evidence["witnesses"]:
+                witness = evidence["witnesses"][0]
+                side, parent, child = next(
+                    (t, p, c)
+                    for t, p, c, a, b in admitted_edges(
+                        request.tree, request.start_tree
+                    )
+                    if witness["abstract_endpoints"] == [a, b]
+                )
+                witness["candidate_edge"] = {
+                    "parent_index": parent,
+                    "child_index": child,
+                }
+                if request.tree.spec.trees == 2:
+                    witness["candidate_edge"].update(
+                        tree=side,
+                        direction=(
+                            "parent_to_child"
+                            if side == request.start_tree
+                            else "child_to_parent"
+                        ),
+                    )
+            request.record.pop("reason", None)
+            request.record.update(evidence)
+        self.pending_witnesses.clear()
 
-    def _rrt_witness(
-        self,
-        output: RrtOutput,
-        tree: RrtReplay,
-        rollout: Trajectory,
-        entry: PhysicalState,
-        case,
-        location,
-        execution,
+    def _steer_witness(
+        self, request: WitnessRequest, case, evidence, attempted
     ) -> dict:
-        model = rrt_model(
-            tree, output.chart, executed=True, start_tree=output.start_tree
-        )
-        rollout.source = f"RRT controller replay {len(self.paths)}"
-        evidence = check_environment(model, entry, [*self.paths, rollout], execution)
-        if any(w["trajectory"] == rollout.source for w in evidence["witnesses"]):
-            self.paths.append(rollout)
-        if not evidence.get("missing_actions") or not hasattr(
-            self.domain, "witness_control_to"
-        ):
-            return evidence
-        # A simulator reset and the ordinary control prefix establish a valid start.
-        # Approach the parent through the tree when it predates the sampling loop.
-        for points in witness_routes(tree, output.chart, output.start_tree):
+        """Approach an admitted RRT edge in its physical direction."""
+        tree = request.tree
+        assert tree is not None and request.chart is not None
+        for points in witness_routes(tree, request.chart, request.start_tree):
+            key = (
+                request.chart,
+                request.call_index,
+                request.model.root,
+                tuple(points),
+                tree.spec.wrap,
+            )
+            if key in attempted:
+                continue
+            attempted.add(key)
             try:
-                probe = self._approach_edge(model, points, case, location[0])
+                # Call zero is reset. Action call n+1 starts after n controls.
+                probe = self._approach_edge(
+                    request.model, points, case, max(0, request.call_index - 1)
+                )
             except EVALUATION_ERRORS as exc:
                 self.probe_errors.append(f"RRT edge probe: {exc}")
                 continue
             self.paths.append(probe)
-            evidence = check_environment(model, entry, [probe], execution)
-            if not evidence.get("missing_actions"):
+            evidence = check_environment(request.model, request.entry, self.paths)
+            if not evidence["missing_actions"]:
                 break
         return evidence
 
-    def _approach_edge(self, model, points, case, call_index) -> Trajectory:
-        state, _ = self.domain.reset(case)
+    def _probe_starts(
+        self, model: ActionModel, horizon: int
+    ) -> Iterator[tuple[int, int, Hashable]]:
+        """One replayable prefix per reached cell, including newly appended trials."""
+        seen: set[Hashable] = set()
+        for path_index, path in enumerate(self.paths):
+            for prefix, physical in enumerate(path.states):
+                if prefix >= horizon:
+                    break
+                if physical.goal:
+                    continue
+                try:
+                    node = model.project(physical.observation)
+                except EVALUATION_ERRORS:
+                    continue
+                if node is not None and node not in seen:
+                    seen.add(node)
+                    yield path_index, prefix, node
+
+    def _missing_witnesses(self, model, entry, case, evidence, attempted) -> dict:
+        """Try each missing move from a bounded number of distinct reached cells."""
+        # Equivalent grid projections stop a trial in the same target cell.
+        chart = getattr(model.project, "__self__", None)
+        projection = chart if isinstance(chart, AffineGrid) else id(model.project)
+        remaining = dict.fromkeys(model.actions, GRID_PROBE_STARTS)
+        for path_index, prefix, source in self._probe_starts(
+            model, self.domain.max_steps(case)
+        ):
+            for action in model.actions:
+                if not remaining[action] or action not in evidence["missing_actions"]:
+                    continue
+                try:
+                    proposal = model.witness_target(action, source)
+                    if proposal is None or not model.permits(
+                        action, source, proposal[0]
+                    ):
+                        continue
+                    dest, physical_target = proposal
+                    target = (dest, tuple(physical_target))
+                except EVALUATION_ERRORS as exc:
+                    self.probe_errors.append(f"action proposal: {exc}")
+                    continue
+                remaining[action] -= 1
+                key = (projection, path_index, prefix, source, target)
+                if key in attempted:
+                    continue
+                attempted.add(key)
+                try:
+                    probe = self._approach_edge(
+                        model,
+                        [target],
+                        case,
+                        prefix,
+                        path=self.paths[path_index],
+                        source=source,
+                        label="action probe",
+                    )
+                    self.paths.append(probe)
+                    evidence = check_environment(model, entry, self.paths)
+                except EVALUATION_ERRORS as exc:
+                    self.probe_errors.append(f"action probe: {exc}")
+            if not any(remaining[a] for a in evidence["missing_actions"]):
+                break
+        return evidence
+
+    def _approach_edge(
+        self,
+        model,
+        points,
+        case,
+        prefix_length,
+        *,
+        path: Trajectory | None = None,
+        source=None,
+        label="RRT edge probe",
+    ) -> Trajectory:
+        """Replay the source prefix from its own reset, then steer in the simulator."""
+        token = None if path is None else path.reset_token
+        controls = self.controls if path is None else path.controls
+        state = self._probe_reset(case, token)
         probe = Trajectory(
-            [self.measure(state)], [], f"RRT edge probe {len(self.paths)}"
+            [self.measure(state)], [], f"{label} {len(self.paths)}", token
         )
 
         def step(action) -> bool:
@@ -529,11 +564,11 @@ class EpisodeGrounding:
             probe.controls.append(action_tuple(action))
             return terminated or truncated
 
-        for action in self.controls[: max(0, call_index - 1)]:
+        for action in controls[:prefix_length]:
             if step(action):
                 return probe
         node = model.project(probe.states[-1].observation)
-        if node != model.root:
+        if node != (model.root if source is None else source):
             return probe
         for point, target in points:
             while node != point:
@@ -541,21 +576,61 @@ class EpisodeGrounding:
                     return probe
                 if step(self.domain.witness_control_to(state, target)):
                     return probe
-                reached = model.project(probe.states[-1].observation)
-                if node == reached:
+                try:
+                    reached = model.project(probe.states[-1].observation)
+                except AmbiguousProjection:
+                    reached = None  # An intermediate step can cross an unowned edge.
+                # A continuous move can advance within a single abstract grid cell.
+                if node == reached and (
+                    model.witness_target is None
+                    or np.array_equal(
+                        probe.states[-1].observation, probe.states[-2].observation
+                    )
+                ):
                     return probe
                 node = reached
         return probe
 
     def check(
-        self, rule: dict, candidates: dict, *, start_trees=None, development=False
+        self,
+        rule: dict,
+        candidates: dict,
+        *,
+        start_trees=None,
+        development=False,
+        defer_witnesses=False,
+        site=None,
+        call_index=0,
+        model_points=None,
     ) -> dict:
         """Compare every Check 1 survivor with the same physical evidence."""
         results = {}
+        bindings = rule.get("model_readouts", {})
+        errors = {
+            name: _check_model_projection(
+                AffineGrid.from_rule(rule), model_points, name, sites
+            )
+            for name, sites in bindings.items()
+        }
         for identifier, (explanation, engine) in candidates.items():
             failure = {"status": "unresolved", "attributed_policy_work": 0}
             try:
-                if rule["kind"] == "unavailable":
+                predicate = (
+                    explanation.mapping.model
+                    if isinstance(explanation, GridExplanation)
+                    and explanation.spec.model == "own"
+                    else None
+                )
+                model_error = errors.get(predicate) if predicate is not None else None
+                if (
+                    bindings
+                    and predicate not in bindings
+                    and "returned_path_readout" not in rule
+                ):
+                    result = {**failure, "reason": "unbound_model_readout"}
+                elif model_error:
+                    result = {**failure, **model_error}
+                elif rule["kind"] == "unavailable":
                     result = {**failure, "reason": rule["reason"]}
                 elif self.error or self.entry is None:
                     result = {
@@ -564,7 +639,9 @@ class EpisodeGrounding:
                         "error": self.error or self.input_error,
                     }
                 else:
-                    paths = self.paths
+                    tree, chart = None, None
+                    side = 0
+                    paths = [] if defer_witnesses else self.paths
                     if rule["kind"] == "domain":
                         model = self.domain.grounding_model(rule, explanation, engine)
                     elif (
@@ -575,7 +652,7 @@ class EpisodeGrounding:
                         and len(engine.weights) == rule["dimensions"]
                     ):
                         chart = _physical_chart(rule)
-                        side = _start_side(
+                        bound_side = _start_side(
                             rule,
                             engine,
                             chart,
@@ -584,18 +661,15 @@ class EpisodeGrounding:
                             identifier,
                             development,
                         )
-                        if side is None:
+                        if bound_side is None:
                             results[identifier] = {
                                 **failure,
                                 "reason": "rrt_start_tree_unavailable",
                             }
                             continue
-                        model = rrt_model(
-                            engine, chart, executed=False, start_tree=side
-                        )
-                        paths = (
-                            []
-                        )  # Candidate edges become available after the physical replay.
+                        side = bound_side
+                        tree = engine
+                        model = rrt_model(engine, chart, executed=True, start_tree=side)
                     else:
                         model = (
                             _grid_model(engine, rule)
@@ -608,6 +682,22 @@ class EpisodeGrounding:
                         if model is not None
                         else {**failure, "reason": "missing_action_model"}
                     )
+                    if (
+                        defer_witnesses
+                        and model is not None
+                        and result.get("reason")
+                        not in (
+                            "root_mismatch",
+                            "missing_input_projection",
+                        )
+                    ):
+                        if site is not None:
+                            self.eligible.setdefault(site, set()).add(identifier)
+                        self.pending_witnesses.append(
+                            WitnessRequest(
+                                model, self.entry, result, tree, chart, side, call_index
+                            )
+                        )
                     if rule["kind"] == "affine-grid" and isinstance(engine, GridSearch):
                         result["abstract_goal_cell"] = engine.goal
             except EVALUATION_ERRORS as exc:

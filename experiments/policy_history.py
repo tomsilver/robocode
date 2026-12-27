@@ -318,7 +318,8 @@ def metrics(run_dir: Path) -> dict:
                 late[(entry["site"], entry["unreadable"])] += 1
         # Recomputed from the recorded runs, so older reports get the same metrics.
         found, stuck, stuck_calls = decisions(
-            [r for r in episode["runs"] if r["part_status"] != "not_search_shaped"]
+            [r for r in episode["runs"] if r["part_status"] != "not_search_shaped"],
+            report["frozen"]["parts"],
         )
         pooled.extend(found)
         calls = len(episode["calls"]) + 1

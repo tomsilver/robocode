@@ -188,7 +188,11 @@ def write_summaries(output_dir: Path, summaries: list[dict]) -> None:
             rate_text(
                 row.get("mean_planning_rate"), row.get("lower_bound_planning_rate")
             ),
-            row.get("mean_stuck_searches"),
+            (
+                row.get("mean_stuck_searches")
+                if row.get("complete") is not False
+                else "unknown"
+            ),
             _with_unit(spread_text(row.get("squares_per_decision")), row.get("units")),
             spread_text(row.get("floor_per_decision"), 2, False),
             searches_text(row.get("searches_per_decision")),

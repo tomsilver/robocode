@@ -904,7 +904,7 @@ def tree_part(program, bank, text: str):
 class SingleTreeGroundingTest(unittest.TestCase):
     """Physical meaning and replay of the same independently fitted tree rule."""
 
-    def test_reflected_coordinates_pass_check_one_and_fail_the_native_task(self):
+    def test_single_tree_without_goal_binding_remains_unresolved(self):
         """Isolate the single tree's physical interpretation by reflecting its route."""
         domain, program = DiscWorld(), PolicyProgram(RRT_ONCE)
         site = next(
@@ -924,17 +924,11 @@ class SingleTreeGroundingTest(unittest.TestCase):
         summary = validate_policy(program, domain, bank)["grounding_validation"][site]
         (verdict,) = summary["candidates"].values()
         self.assertEqual(
-            (verdict["check1"], verdict["check2"]), ("supported", "rejected")
+            (verdict["check1"], verdict["check2"]), ("supported", "unresolved")
         )
         record = summary["example"]
         self.assertEqual(record["root"]["expected"], record["root"]["mapped"])
-        self.assertEqual(record["reason"], "task_not_solved")
-        replay = record["task_execution"]
-        self.assertEqual(replay["substitutions"], 1)
-        self.assertTrue(replay["ordinary"]["solved"])
-        self.assertFalse(replay["candidate"]["solved"])
-        self.assertEqual(replay["candidate"]["steps"], domain.max_steps((3, 100)))
-        self.assertLess(replay["replacement"][-1][0], 0)
+        self.assertEqual(record["reason"], "missing_abstract_goal")
 
     def test_steering_limit_changes_the_regenerated_tree_at_the_same_seed(self):
         """Two step limits give different routes even with the random stream fixed."""
@@ -1003,10 +997,13 @@ class SingleTreeGroundingTest(unittest.TestCase):
         path = Trajectory(
             [entry, *(trials.measure(domain.step(u)[0]) for u in controls)], controls
         )
-        complete = {"ordinary": {"solved": True}, "candidate": {"solved": True}}
 
         def check(model, trajectory):
-            return check_environment(model, entry, [trajectory], complete)
+            return check_environment(
+                replace(model, abstract_goal=lambda n: n == tuple(state["goal"])),
+                entry,
+                [trajectory],
+            )
 
         self.assertEqual(
             check(rrt_model(tree, chart, executed=True), path)["reason"],
@@ -1108,12 +1105,12 @@ class SingleTreeGroundingTest(unittest.TestCase):
         )
         bank = discover_policy(program, domain, ((1, 0),), ((3, 100),))
         result = validate_policy(program, domain, bank)["grounding_validation"][site]
-        self.assertEqual(result["combined_supported"], 1, result["example"])
-        replay = result["example"]["task_execution"]
-        self.assertEqual(replay["controller_output"], "waypoints")
-        self.assertEqual(replay["prefix_steps"], 1)
+        self.assertEqual(result["check1_supported"], 1)
+        self.assertEqual(result["example"]["reason"], "missing_abstract_goal")
+        self.assertEqual(result["example"]["missing_actions"], [])
+        self.assertEqual(result["example"]["call"], 2)
 
-    def test_unbound_route_is_unresolved_even_when_the_policy_solves(self):
+    def test_discarded_route_still_supplies_an_action_witness(self):
         """Native success alone gives no credit to an unbound route."""
         source = RRT_ONCE.replace("self.path = self._rrt", "self._rrt")
         program, domain = PolicyProgram(source), DiscWorld()
@@ -1123,7 +1120,8 @@ class SingleTreeGroundingTest(unittest.TestCase):
         (summary,) = result["grounding_validation"].values()
         self.assertEqual(summary["check1_supported"], 1)
         self.assertEqual(summary["example"]["status"], "unresolved")
-        self.assertEqual(summary["example"]["reason"], "rrt_route_unavailable")
+        self.assertEqual(summary["example"]["reason"], "missing_abstract_goal")
+        self.assertEqual(summary["example"]["missing_actions"], [])
 
 
 class ConnectGroundingTest(unittest.TestCase):
@@ -1151,17 +1149,17 @@ class ConnectGroundingTest(unittest.TestCase):
         )
         validation = validate_policy(program, domain, bank)
         self.assertEqual(
-            validation["grounding_validation"][site]["combined_supported"], 1
+            validation["grounding_validation"][site]["check1_supported"], 1
         )
         self.assertEqual(len(validation["episodes"]), 1)
         episode = validation["episodes"][0]
         (run,) = (r for r in episode["runs"] if r["site"] == site)
         (candidate,) = run["explanations"].values()
         result = candidate["environment"]
-        replay = result["task_execution"]
-        self.assertEqual(replay["ordinary"]["steps"], 72)
-        self.assertEqual(replay["candidate"]["steps"], 72)
-        self.assertTrue(replay["ordinary"]["solved"] and replay["candidate"]["solved"])
+        self.assertTrue(episode["solved"])
+        self.assertEqual(episode["steps"], 72)
+        self.assertEqual(result["reason"], "goal_mismatch")
+        self.assertTrue(result["goal"]["counterexample"]["task"])
         (witness,) = result["witnesses"]
         first, last = witness["interval"]
         trajectory = next(
@@ -1241,12 +1239,11 @@ class ConnectGroundingTest(unittest.TestCase):
         before = bank.fingerprint
         report = validate_policy(program, domain, bank)["grounding_validation"][site]
         self.assertEqual(before, bank.fingerprint)
-        self.assertGreater(report["combined_supported"], 0, report["example"])
+        self.assertEqual(report["check2_supported"], 1)
         example = report["example"]
         self.assertEqual(len(example["root"]["expected"]), 4)
-        replay = example["task_execution"]
-        self.assertEqual(len(replay["replacement"][-1]), 4)
-        self.assertTrue(replay["ordinary"]["solved"] and replay["candidate"]["solved"])
+        self.assertEqual(example["missing_actions"], [])
+        self.assertEqual(example["status"], "supported")
 
         # The same physical task exposing only two axes cannot certify the full node.
         class IncompleteObservation(FourAxisWorld):
@@ -1260,8 +1257,8 @@ class ConnectGroundingTest(unittest.TestCase):
         self.assertEqual(incomplete["check2_supported"], 0)
         self.assertEqual(incomplete["example"]["status"], "unresolved")
 
-    def test_no_joined_route_keeps_check_two_unresolved(self):
-        """Blocking every passive extension on held-out data prevents a paired plan."""
+    def test_unjoined_trees_can_witness_steering(self):
+        """A real steering segment suffices even when no path joins the trees."""
         source = RRT_CONNECT.replace("range(2000)", "range(60)").replace(
             "if not self._edge(b[0][j], step, obstacles):",
             "if len(obstacles) == 5 or not self._edge(b[0][j], step, obstacles):",
@@ -1274,9 +1271,9 @@ class ConnectGroundingTest(unittest.TestCase):
         summary = validate_policy(program, domain, bank)["grounding_validation"][site]
         (result,) = summary["candidates"].values()
         self.assertEqual(
-            (result["check1"], result["check2"]), ("supported", "unresolved")
+            (result["check1"], result["check2"]), ("supported", "supported")
         )
-        self.assertEqual(summary["example"]["reason"], "rrt_connection_unavailable")
+        self.assertEqual(summary["example"]["missing_actions"], [])
 
     def test_renamed_steering_and_start_in_the_second_tree(self):
         """Bind both argument orders and freeze the second tree as the physical start."""
@@ -1303,8 +1300,10 @@ class ConnectGroundingTest(unittest.TestCase):
         )
         bank = discover_policy(program, domain, ((1, 0), (3, 1)), ((5, 101),))
         report = validate_policy(program, domain, bank)["grounding_validation"][site]
-        self.assertGreater(report["combined_supported"], 0, report["example"])
-        self.assertEqual(report["example"]["task_execution"]["rrt"]["start_tree"], 1)
+        self.assertEqual(report["combined_supported"], 1)
+        goal = report["example"]["goal"]
+        self.assertEqual(goal["search_goals"], [goal["projected"]])
+        self.assertEqual(report["example"]["missing_actions"], [])
         self.assertEqual(
             set(bank.parts[site]["grounding"]["start_trees"].values()), {1}
         )
@@ -1342,12 +1341,8 @@ class ConnectGroundingTest(unittest.TestCase):
         )
         record = summary["example"]
         self.assertEqual(record["root"]["mapped"], record["root"]["expected"])
-        self.assertEqual(record["reason"], "task_not_solved")
-        replay = record["task_execution"]
-        self.assertTrue(replay["rrt"]["meeting"])
-        self.assertTrue(replay["ordinary"]["solved"])
-        self.assertFalse(replay["candidate"]["solved"])
-        self.assertEqual(replay["candidate"]["steps"], domain.max_steps((3, 100)))
+        self.assertEqual(record["reason"], "target_mismatch")
+        self.assertNotIn(record["goal"]["projected"], record["goal"]["search_goals"])
 
     def test_different_limits_change_both_trees_under_the_same_sampler(self):
         """Both halves use the candidate's steering limit before the controller runs."""
@@ -1439,9 +1434,10 @@ class ConnectGroundingTest(unittest.TestCase):
             model,
             trial.entry,
             [path],
-            {"ordinary": {"solved": True}, "candidate": {"solved": True}},
         )
-        self.assertEqual(result["status"], "supported")
+        self.assertEqual(result["reason"], "target_mismatch")
+        self.assertEqual(result["goal"]["search_goals"], [model.project(goal)])
+        self.assertEqual(result["goal"]["projected"], model.project(state["goal"]))
         self.assertEqual(result["witnesses"][0]["interval"], [2, 4])
 
         rule = {"kind": "planar-rrt", "origin": chart.origin, "axes": chart.axes}
@@ -1536,16 +1532,12 @@ class DiscWorldPoliciesTest(unittest.TestCase):
 
         physical = validation["grounding_validation"][site]
         self.assertEqual(
-            physical["candidates"][explanation.identifier]["combined"], "supported"
-        )
-        self.assertEqual(part["grounding"]["development"]["check2_supported"], 1)
-        self.assertEqual(
-            part["grounding"]["rrt_outputs"][explanation.identifier], ["path"]
+            physical["candidates"][explanation.identifier]["combined"], "unresolved"
         )
         for episode in validation["episodes"]:
             (run,) = (r for r in episode["runs"] if r["site"] == site)
             result = run["explanations"][explanation.identifier]["environment"]
-            self.assertEqual(result["status"], "supported", result)
+            self.assertEqual(result["reason"], "missing_abstract_goal")
             self.assertEqual(result["attributed_policy_work"], 0)
             self.assertEqual(result["root"]["mapped"], result["root"]["expected"])
             self.assertEqual(result["required_actions"], ["steer"])
@@ -1571,16 +1563,7 @@ class DiscWorldPoliciesTest(unittest.TestCase):
             np.testing.assert_allclose(
                 [positions[first], positions[last]], [a, b], atol=1e-9, rtol=0
             )
-            replay = result["task_execution"]
-            self.assertEqual(replay["substitutions"], 1)
-            self.assertTrue(
-                replay["ordinary"]["solved"] and replay["candidate"]["solved"]
-            )
-            self.assertEqual(
-                replay["rrt"]["proposals"],
-                replay["rrt"]["added"] + replay["rrt"]["blocked"],
-            )
-            self.assertGreater(replay["rrt"]["blocked"], 0)
+            self.assertNotIn("task_execution", result)
 
     def test_rrt_planned_once_plans_at_reset_only(self):
         """One searching decision per episode, counted in nodes."""
@@ -1603,7 +1586,6 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         self.assertEqual(explanation.spec.trees, 2)
         self.assertEqual(explanation.spec.turns, "alternate")
         self.assertEqual(part["grounding"]["start_trees"], {explanation.identifier: 0})
-        self.assertEqual(part["grounding"]["development"]["check2_supported"], 1)
         self.assertEqual(
             validation["grounding_validation"][site]["candidates"][
                 explanation.identifier
@@ -1618,23 +1600,14 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         self.assertTrue(all(r["reached_goal"] for r in runs))
         for run in runs:
             env = run["explanations"][explanation.identifier]["environment"]
-            self.assertEqual(env["status"], "supported", env)
+            self.assertEqual(env["status"], "supported")
+            self.assertEqual(env["goal"]["search_goals"], [env["goal"]["projected"]])
             self.assertEqual(env["attributed_policy_work"], 0)
             self.assertEqual(env["required_actions"], ["steer"])
             self.assertEqual(len(env["witnesses"]), 1)
-            replay = env["task_execution"]
-            self.assertEqual(replay["substitutions"], 1)
-            self.assertTrue(
-                replay["ordinary"]["solved"] and replay["candidate"]["solved"]
-            )
-            tree = replay["rrt"]
-            self.assertEqual({t for t, _ in tree["meeting"]["nodes"]}, {0, 1})
-            self.assertTrue(all(tree["added_by_tree"]))
-            self.assertEqual(
-                tree["added"] + tree["blocked"],
-                tree["extend_proposals"] + tree["connect_proposals"],
-            )
-        self.assertGreater(tree["blocked"], 0)
+            witness = env["witnesses"][0]
+            self.assertIn(witness["candidate_edge"]["tree"], (0, 1))
+            self.assertTrue(witness["controls"])
 
     def test_rrt_connect_in_swapped_numpy_arrays_is_explained(self):
         """Arrays with counters, variables swapped every pass: the same
@@ -1712,8 +1685,8 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         (explanation,) = part["explanations"]
         self.assertTrue(explanation.spec.partial)
         result = validation["grounding_validation"][site]
-        self.assertEqual(result["combined_supported"], 1, result["example"])
-        self.assertGreater(result["example"]["task_execution"]["rrt"]["shortened"], 0)
+        self.assertEqual(result["example"]["reason"], "missing_abstract_goal")
+        self.assertEqual(result["example"]["missing_actions"], [])
         self.assertEqual(explanation.spec.caps, (0.1, 0.1))
         runs = [
             r for e in validation["episodes"] for r in e["runs"] if r["site"] == site
@@ -1729,8 +1702,8 @@ class DiscWorldPoliciesTest(unittest.TestCase):
         site, part, _ = tree_part(program, bank, "for _ in range(3000)")
         self.assertEqual(part["status"], "search")
         result = validation["grounding_validation"][site]
-        self.assertEqual(result["combined_supported"], 1, result["example"])
-        self.assertEqual(result["example"]["task_execution"]["rrt"]["initial_nodes"], 5)
+        self.assertEqual(result["example"]["reason"], "missing_abstract_goal")
+        self.assertEqual(result["example"]["missing_actions"], [])
         _, seeding, audit = tree_part(program, bank, "for dx, dy in")
         self.assertNotEqual(seeding["status"], "search")
         self.assertEqual(audit["random_passes"], 0)

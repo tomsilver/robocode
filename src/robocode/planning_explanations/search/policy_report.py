@@ -5,12 +5,11 @@
 
 import html
 import json
-from collections import Counter
-from dataclasses import asdict
 from pathlib import Path
 
 from .policy_discovery import DEPTH, EFFORT, UNREADABLE, FrozenPolicyBank, sampling
 from .policy_runner import PolicyProgram, site_order
+from .policy_verify import explanation_data
 
 # The finding written for a policy that could not be analysed at all.
 UNRESOLVED_FINDING: dict[str, object] = {
@@ -116,9 +115,9 @@ RULES = (
     "it never left its start square. A searching decision is a call with at least "
     "one run that got beyond its start. Planning rate = searching decisions / calls "
     "(all calls, reset included). Squares per searching decision sums M over the "
-    "call's runs; floor per searching decision multiplies each run's squares by the "
-    "area of one of its squares, read from the part's plan read-out (metres between "
-    "two neighbouring squares). Searches per searching decision counts those runs. "
+    "call's runs. Floor per searching decision multiplies each run's cell count by "
+    "the area of one cell in its frozen physical grid. A missing or ambiguous grid "
+    "leaves the floor area unknown. Searches per searching decision counts those runs. "
     "prev_planning_score = planning rate x mean squares per searching decision = "
     "(sum of M over the episode) / calls: the method's per-call score, kept for "
     "comparison; it mixes how often a policy plans with how big its plans are, and "
@@ -159,7 +158,7 @@ RULES = (
     "every node added from the target each pass drew and whether the policy's own "
     "collision check let the node in, both read from the run. Eligible RRT runs "
     "receive paired node moves. Stored plans can be checked against the edited "
-    "tree path. Check 2 requires a physical action model and an executable output."
+    "tree path."
 )
 
 SAMPLING_NOTE = (
@@ -350,24 +349,106 @@ def _rrt_row(site: str, part: dict, identifier: str | None) -> list:
     ]
 
 
-def _spec_row(site: str, part: dict, identifier: str | None) -> list:
+def _spec_row(site: str, part: dict, validation: dict) -> list:
+    identifier = part.get("selected")
     chosen = next((e for e in part["explanations"] if e.identifier == identifier), None)
     if chosen is None:
-        return [site] + [None] * 9
+        return [site] + [None] * 10
     spec, mapping = chosen.spec, chosen.mapping
+    limit = chosen.depth_limit
+    selection = spec.selection
+    stale = spec.stale
+    if stale == "skip_worse_cost":
+        stale = "skip when queued g > best g"
+        if spec.stale_margin:
+            stale += f" + {spec.stale_margin:g}"
+    if limit is not None:
+        family = "DFS" if selection == "lifo" else "BFS"
+        selection = f"{selection} (depth-limited {family})"
+    if spec.layout == "paths":
+        representation = (
+            f"root={mapping.root}, frontier={mapping.frontier} (whole paths)"
+        )
+    else:
+        representation = (
+            f"root={mapping.root}, frontier={mapping.frontier}, parents={mapping.parents}, "
+            f"costs={mapping.costs}"
+        )
+    if mapping.goal:
+        representation += f", goal={mapping.goal}"
+    goal_timing = spec.goal_timing
+    valid = validation.get("bank_validation", {}).get(site, {})
+    other_timings = sorted(
+        {
+            e.spec.goal_timing
+            for e in part["explanations"]
+            if valid.get(e.identifier) == "supported"
+            and e.spec.goal_timing != goal_timing
+        }
+    )
+    if other_timings:
+        goal_timing += f" (also fits {', '.join(other_timings)})"
+    if chosen.selection_guard is not None:
+        guard = chosen.selection_guard
+        representation += f", {guard.counter} < {guard.limit} (selection budget)"
+        ordinary = [
+            r["explanations"][identifier]
+            for ep in validation["episodes"]
+            for r in ep["runs"]
+            if r["site"] == site
+            and r.get("explanations", {}).get(identifier, {}).get("status")
+            == "supported"
+        ]
+        if ordinary and not any(r["selections_with_alternatives"] for r in ordinary):
+            selection += " (no ordinary selection among alternatives)"
+    if isinstance(limit, str):
+        observed = {
+            run["explanations"][identifier]["depth_limit"]
+            for episode in validation["episodes"]
+            for run in episode["runs"]
+            if run["site"] == site
+            and "depth_limit" in run["explanations"].get(identifier, {})
+        }
+        if observed:
+            limit = f"{limit} ({', '.join(map(str, sorted(observed)))})"
     return [
         site,
-        spec.selection,
-        spec.priority,
+        selection,
+        None if spec.layout == "paths" else spec.priority,
         spec.heuristic,
-        spec.goal_timing,
-        spec.relaxation,
-        spec.stale,
+        goal_timing,
+        "enqueue every walk" if spec.layout == "paths" else spec.relaxation,
+        None if spec.layout == "paths" else stale,
+        limit,
         spec.neighborhood,
         f"{spec.model} ({mapping.model})" if mapping.model else spec.model,
-        f"root={mapping.root}, frontier={mapping.frontier}, parents={mapping.parents}, "
-        f"costs={mapping.costs}" + (f", goal={mapping.goal}" if mapping.goal else ""),
+        representation,
     ]
+
+
+def _waypoint_summary(summary: dict) -> str | None:
+    """Describe the stored output independently of the simulator verdict."""
+    if not summary:
+        return None
+    counts = summary["counts"]
+    text = ", ".join(
+        f"{counts[key]} {label}"
+        for key, label in (
+            ("matched", "matched"),
+            ("mismatch", "mismatched"),
+            ("unresolved", "unresolved"),
+        )
+        if key in counts
+    )
+    example = summary["example"]
+    if example:
+        text += (
+            f". Case {tuple(example['case'])}, call {example['call']}. "
+            f"Cell {tuple(example['cell'])} maps to {tuple(example['predicted'])}. "
+            f"Stored {tuple(example['observed'])} in {example['attribute']} "
+            f"at {example['site']}."
+        )
+    return text
 
 
 def _grounding_example(example: dict) -> str:
@@ -377,55 +458,62 @@ def _grounding_example(example: dict) -> str:
     reason = example.get("reason")
     case = example["case"]
     prefix = f"Case ({case[0]}, {case[1]}), call {example['call']}. "
-    execution = example.get("task_execution", {})
-    if "candidate" in execution:
-
-        def outcome(arm: str) -> str:
-            trial = execution[arm]
-            return f"{'solved' if trial['solved'] else 'unsolved'} at step {trial['steps']}"
-
-        prefix += (
-            f"Original policy {outcome('ordinary')}. Candidate with the same "
-            f"controller {outcome('candidate')}. "
+    if "required_actions" in example:
+        required, missing = example["required_actions"], example.get(
+            "missing_actions", ()
         )
-        if tree := execution.get("rrt"):
-            prefix += f"The regenerated RRT accepted {tree['added']} of {tree['proposals']} proposals. "
-            if meeting := tree.get("meeting"):
-                a, b = tree["added_by_tree"]
-                prefix += (
-                    f"The two trees added {a} and {b} nodes and met at "
-                    f"({', '.join(format(v, '.4g') for v in meeting['point'])}). "
-                )
-        if choice := execution.get("selection"):
-            cell = tuple(choice["candidate_endpoint"])
-            prefix += (
-                f"Both selected the same waypoint in cell {cell}. "
-                if choice["same_waypoint"]
-                else f"The policy chose a different waypoint from the regenerated result, in cell {cell}. "
-            )
-    if reason == "root_mismatch":
-        root = example["root"]
+        prefix += (
+            f"{len(required) - len(missing)}/{len(required)} action types witnessed. "
+        )
+    if reason == "goal_mismatch":
+        mismatch = example["goal"]["counterexample"]
+        where = (
+            f"all possible cells {json.dumps(mismatch['possible_cells'])} have"
+            if "possible_cells" in mismatch
+            else f"state {mismatch['mapped']} has"
+        )
         return (
-            f"{prefix}Input maps to {root['mapped']}. Search root {root['expected']}."
+            prefix + f"At {mismatch['trajectory']} step {mismatch['step']}, "
+            f"{where} abstract goal {mismatch['abstract']} "
+            f"and task goal {mismatch['task']}."
+        )
+    goal = example.get("goal", {})
+    projected = json.dumps(goal["projected"]) if "projected" in goal else None
+    if reason in ("target_mismatch", "ambiguous_target_projection"):
+        target = (
+            "The target is ambiguous at the boundary shared by "
+            f"{json.dumps(goal['possible_cells'])}."
+            if "possible_cells" in goal
+            else f"The task target projects to {projected}."
+        )
+        return (
+            f"{prefix}{target} The search targets {json.dumps(goal['search_goals'])}."
+        )
+    if reason == "missing_task_target":
+        return prefix + "The declared task target point was unavailable."
+    if reason == "missing_target_projection":
+        return prefix + "The task target point could not be projected."
+    if reason == "missing_search_target":
+        return prefix + "The search's goal nodes could not be identified."
+    if reason == "missing_abstract_goal":
+        return prefix + "The explanation has no bound goal predicate."
+    if reason == "missing_task_goal":
+        return prefix + "The task goal label was unavailable."
+    if reason in ("root_mismatch", "ambiguous_root_projection"):
+        root = example["root"]
+        origin = (
+            "The input is ambiguous at the boundary shared by "
+            f"{json.dumps(root['possible_cells'])}."
+            if "possible_cells" in root
+            else f"Input maps to {root['mapped']}."
+        )
+        return f"{prefix}{origin} Search root {root['expected']}."
+    if reason == "ambiguous_goal_projection":
+        return (
+            prefix + "A visited boundary belongs to cells with different goal labels."
         )
     if reason == "witness_budget":
         return f"{prefix}Actions still missing on this invocation {example['missing_actions']}."
-    if reason == "task_not_solved":
-        return prefix + "Paired task-success check failed."
-    if reason == "selection_readout_unavailable":
-        return prefix + "Could not identify a route chosen from this search result."
-    if reason == "rrt_proposal_unavailable":
-        return (
-            prefix
-            + "Could not bind the parent and steering calculation on development."
-        )
-    if reason == "rrt_route_unavailable":
-        return prefix + "Could not identify a unique controller route from this tree."
-    if reason == "rrt_connection_unavailable":
-        return (
-            prefix
-            + "The two trees did not meet, so this call supplied no joined route."
-        )
     if reason == "rrt_start_tree_unavailable":
         return (
             prefix
@@ -433,58 +521,12 @@ def _grounding_example(example: dict) -> str:
         )
     if reason:
         return prefix + reason.replace("_", " ").capitalize() + "."
-    return prefix + "Root matched and all actions have witnesses."
-
-
-def _selection_rows(bank, program, validation) -> list[list]:
-    """Count local verdicts so a hard instance does not hide a successful replay."""
-    rows = []
-    phases = (
-        ("Development", bank.audit.get("development", ())),
-        ("Held out", validation["episodes"]),
-    )
-    for phase, episodes in phases:
-        for episode in episodes:
-            by_site: dict = {}
-            for run in episode.get("grounding_runs", episode.get("runs", ())):
-                site = run["site"]
-                part = bank.parts.get(site, {})
-                selected = part.get("selected")
-                result = (
-                    run["evidence"].get(selected)
-                    if "evidence" in run
-                    else run["explanations"].get(selected, {}).get("environment")
-                )
-                if result:
-                    by_site.setdefault(site, []).append(result)
-            for site, results in by_site.items():
-                choices = [
-                    r["task_execution"]["selection"]
-                    for r in results
-                    if "selection" in r.get("task_execution", {})
-                ]
-                if not choices and not bank.parts[site]["grounding"].get(
-                    "post_search_outputs"
-                ):
-                    continue
-                count = Counter(r["status"] for r in results)
-                rows.append(
-                    [
-                        phase,
-                        tuple(episode["case"]),
-                        program.sites[site]["function"],
-                        count["supported"],
-                        count["rejected"],
-                        count["unresolved"],
-                        (
-                            f"{sum(c['same_waypoint'] for c in choices)} of {len(choices)}"
-                            if choices
-                            else "—"
-                        ),
-                        tuple(choices[0]["candidate_endpoint"]) if choices else "—",
-                    ]
-                )
-    return rows
+    if goal.get("kind") == "target_point":
+        return (
+            prefix
+            + f"The task target projects to {projected}, matching the search goal."
+        )
+    return prefix + "The root and all observed goal labels agree."
 
 
 def save_policy_report(
@@ -517,10 +559,45 @@ def save_policy_report(
         "Joint rejected",
         "Joint unresolved",
         "Example from this phase",
+        "Stored waypoints vs. frozen grid",
     ]
     grounding_rows = []
+    model_readouts = []
     for site, held_out in grounding.items():
-        development = bank.parts[site]["grounding"]["development"]
+        binding = bank.parts[site]["grounding"]
+        development = binding["development"]
+        rule = binding["rule"]
+        if "boundary" in rule:
+            x, y = rule["boundary"]
+            route = rule.get("returned_path_readout")
+            source = (
+                f" Development recorded a stored route conversion at {route}."
+                if route
+                else ""
+            )
+            function = program.sites[site]["function"]
+            if "input_readout" in rule:
+                location = rule["input_readout"]["site"]
+                model_readouts.append(
+                    f"Grid positions near an edge for {function} use the input conversion "
+                    f"observed at {location}.{source}"
+                )
+            else:
+                precision = (
+                    " A fitted position whose uncertainty crosses an edge can map to either cell."
+                    if "fit_error" in rule
+                    else ""
+                )
+                model_readouts.append(
+                    f"Grid-edge conventions for {function} in grid-axis order are {x}, {y}."
+                    f"{precision}{source}"
+                )
+        for predicate, locations in rule.get("model_readouts", {}).items():
+            model_readouts.append(
+                f"The grid mapping for {program.sites[site]['function']} was learned from "
+                f"cell-to-point conversions in the {predicate} predicate "
+                f"at {', '.join(locations)}."
+            )
         for phase, results in (("Development", development), ("Held out", held_out)):
             grounding_rows.append(
                 [
@@ -538,33 +615,23 @@ def save_policy_report(
                         for verdict in ("rejected", "unresolved")
                     ),
                     _grounding_example(results.get("example", {})),
+                    _waypoint_summary(results.get("waypoint_mapping", {})),
                 ]
             )
     grounding_note = (
-        "The Runs column counts loop invocations. Passing Check 1 and Passing Check 2 count candidate "
-        "explanations using only evidence from the named phase. The joint count "
-        "pools one executed witness per abstract action across runs of each frozen candidate. "
-        "Each tested root must match the input. The original policy and the candidate plan "
-        "must both solve the instance with the same downstream controller and the environment's "
-        "native success test. Final states can differ. A failure in a completed pair "
-        "persists. Missing executions are unresolved. Check 2 adds zero policy effort."
+        "Check 2 runs for Check 1 survivors. Each claimed action needs one nonempty simulator "
+        "trajectory whose endpoints map to a transition allowed for that action. Intermediate "
+        "states may be arbitrary. Different actions may use different trials. The root must "
+        "match the planning input. For tasks with an explicit target point, its projection must "
+        "equal the search goal. For predicate tasks the abstract and native goal labels must "
+        "agree on observed states. A missing witness or unavailable goal comparison "
+        "leaves the check unresolved. Each phase reports its own results. The joint verdict "
+        "pools action witnesses across phases for the same frozen explanation. Simulator "
+        "probes add zero policy effort. The waypoint column compares stored output "
+        "with the frozen grid independently of the Check 2 verdict."
     )
-    choice_headers = [
-        "Phase",
-        "Case (obstacles, seed)",
-        "Function",
-        "Passed",
-        "Failed",
-        "Unresolved",
-        "Same spot in completed replays",
-        "First replayed spot (cell)",
-    ]
-    choice_rows = _selection_rows(bank, program, validation)
-    choice_note = (
-        "Each count is one invocation of the preselected explanation. The policy chooses a "
-        "spot after receiving the regenerated search result. Matching the spot and completing "
-        "the environment task are recorded separately."
-    )
+    if model_readouts:
+        grounding_note += " " + " ".join(model_readouts)
     part_rows = []
     for site, part in sorted(bank.parts.items(), key=lambda i: site_order(i[0])):
         info = program.sites[site]
@@ -586,7 +653,7 @@ def save_policy_report(
             ]
         )
     spec_rows = [
-        _spec_row(site, part, part.get("selected"))
+        _spec_row(site, part, validation)
         for site, part in sorted(bank.parts.items())
         if part["status"] == "search" and not sampling(part)
     ]
@@ -610,7 +677,11 @@ def save_policy_report(
                     program_row["followed_plan_share"],
                     program_row["followed_plan_share_max"],
                 ),
-                f'{program_row["stuck_searches"]} ({program_row["stuck_calls"]})',
+                (
+                    f'{program_row["stuck_searches"]} ({program_row["stuck_calls"]})'
+                    if program_row["complete"]
+                    else "unknown"
+                ),
                 program_row["complete"],
             )
         )
@@ -681,8 +752,12 @@ def save_policy_report(
             overall,
             f"{summary['solved']} of {summary['episodes']}",
             share_range(mean["followed_plan_share"], mean["followed_plan_share_max"]),
-            f'{sum(r["stuck_searches"] for r in rows)} '
-            f'({sum(r["stuck_calls"] for r in rows)})',
+            (
+                f'{sum(r["stuck_searches"] for r in rows)} '
+                f'({sum(r["stuck_calls"] for r in rows)})'
+                if summary["complete"]
+                else "unknown"
+            ),
             summary["complete"],
         )
     )
@@ -759,6 +834,7 @@ def save_policy_report(
         "Goal test",
         "Updates",
         "Stale entries",
+        "Depth limit",
         "Moves",
         "Model",
         "Mapping",
@@ -838,18 +914,6 @@ def save_policy_report(
             if grounding_rows
             else []
         ),
-        *(
-            [
-                "### Spot selection by episode",
-                "",
-                choice_note,
-                "",
-                *markdown(choice_headers, choice_rows),
-                "",
-            ]
-            if choice_rows
-            else []
-        ),
         "## Preselected explanations",
         "",
         *markdown(spec_headers, spec_rows),
@@ -888,7 +952,7 @@ def save_policy_report(
         "",
     ]
     report_json = {
-        "schema": 4,
+        "schema": 5,
         "fixture": name,
         "fixture_ground_truth": fixture_truth,
         "finding": finding,
@@ -920,20 +984,11 @@ def save_policy_report(
         *(
             [
                 "<h2>Environment grounding</h2>",
-                f"<p>{grounding_note}</p>",
+                f"<p>{html.escape(grounding_note)}</p>",
                 _table(grounding_headers, grounding_rows),
                 _details("Candidate verdicts and action coverage", grounding),
             ]
             if grounding_rows
-            else []
-        ),
-        *(
-            [
-                "<h3>Spot selection by episode</h3>",
-                f"<p>{choice_note}</p>",
-                _table(choice_headers, choice_rows),
-            ]
-            if choice_rows
             else []
         ),
         "<h2>Preselected explanations</h2>",
@@ -994,7 +1049,10 @@ def save_policy_report(
         body.append(
             _details(
                 f"Part {site}: {len(part['explanations'])} frozen explanations",
-                [{"id": e.identifier, **asdict(e)} for e in part["explanations"]],
+                [
+                    {"id": e.identifier, **explanation_data(e)}
+                    for e in part["explanations"]
+                ],
             )
         )
     for episode in validation["episodes"]:

@@ -70,6 +70,7 @@ class GridSpec:
     # Where an expansion reads the selected cell's cost: the cost table, or the
     # number stored in its heap entry. Equal in ordinary runs; cost edits differ.
     g_source: str = "costs"
+    stale_margin: float = 0.0
 
     def __post_init__(self):
         for name in ("moves", "h_coef", "fields"):
@@ -95,22 +96,50 @@ class GridSpec:
             raise ValueError("Unknown goal timing")
         if self.goal_timing == "none" and self.heuristic != "none":
             raise ValueError("A heuristic needs a goal cell")
-        if self.relaxation not in ("first", "improve"):
+        if self.relaxation not in ("first", "improve", "tree"):
             raise ValueError("Unknown path-update rule")
-        if self.stale not in ("reexpand", "skip"):
+        if (self.layout == "paths") != (self.relaxation == "tree"):
+            raise ValueError("A path frontier queues each permitted walk separately")
+        if self.layout == "paths" and (
+            self.goal_timing == "none" or self.stale != "reexpand"
+        ):
+            raise ValueError("A path frontier returns a walk to a goal")
+        if self.stale not in (
+            "reexpand",
+            "skip",
+            "skip_changed_cost",
+            "skip_worse_cost",
+        ):
             raise ValueError("Unknown stale-entry rule")
         if self.stale == "skip" and self.selection != "min":
             raise ValueError("Stale skipping is defined for priority selection")
+        if self.stale == "skip_worse_cost" and not self.fields:
+            raise ValueError("A queued-cost guard needs a fitted cost field")
+        if (
+            type(self.stale_margin) not in (int, float)
+            or not math.isfinite(self.stale_margin)
+            or self.stale_margin < 0
+            or (self.stale_margin and self.stale != "skip_worse_cost")
+        ):
+            raise ValueError(
+                "Only a queued-cost guard can have a finite nonnegative margin"
+            )
+        if self.stale == "skip_changed_cost" and (
+            not self.ordered or self.layout != "pairs" or self.priority != "g"
+        ):
+            raise ValueError(
+                "This stale rule needs a FIFO/LIFO worklist of (g, cell) pairs"
+            )
         if type(self.neighborhood) is not int or self.neighborhood not in (0, 4, 8):
             raise ValueError("Neighborhood must be 4 or 8, or 0 with a move table")
         if self.model not in MODELS:
             raise ValueError("Model is the policy's predicate, a boolean grid, or open")
-        if self.layout not in ("pairs", "states", "tagged"):
-            raise ValueError("Frontier layout must be pairs, states or tagged")
+        if self.layout not in ("pairs", "states", "tagged", "paths"):
+            raise ValueError("Unknown grid frontier layout")
         if self.layout == "tagged" and self.selection != "min":
             # Extra tie-break numbers only matter to a priority heap.
             raise ValueError("A tagged frontier is a priority heap")
-        if self.layout == "states" and (
+        if self.layout in ("states", "paths") and (
             self.selection == "min"
             or self.priority != "g"
             or self.root_priority != "zero"
@@ -182,6 +211,13 @@ class GridSpec:
         """FIFO/LIFO frontiers compare list order; heaps compare a multiset."""
         return self.selection != "min"
 
+    @property
+    def unit_depths(self) -> bool:
+        """In a unit-step worklist the mapped distance is a depth in edges."""
+        return self.layout == "paths" or (
+            self.ordered and all(self.step_cost(*d) == 1 for d in self.offsets)
+        )
+
 
 @dataclass
 class GridTransition:
@@ -212,14 +248,31 @@ class GridSearch:
     phase: str = "ready"
     reached_goal: bool = False
     pushes: int = 0
+    depth_limit: int | None = field(default=None, kw_only=True)
+    selection_limit: int | None = field(default=None, kw_only=True)
+    selections: int = field(default=0, init=False)
+    goal_walk: tuple[Cell, ...] | None = field(default=None, init=False)
 
     def __post_init__(self):
+        if self.selection_limit is not None and (
+            type(self.selection_limit) is not int or self.selection_limit < 0
+        ):
+            raise ValueError("A selection budget must be a nonnegative integer")
+        if self.depth_limit is not None and (
+            type(self.depth_limit) is not int
+            or self.depth_limit < 0
+            or not self.spec.unit_depths
+        ):
+            raise ValueError("A depth limit needs a nonnegative integer and unit steps")
         if not is_cell(self.root):
             raise ValueError("A grid root must be an integer cell")
         if self.spec.needs_goal and not is_cell(self.goal):
             raise ValueError("These ingredients need a goal cell")
         if self.spec.model != "open" and not callable(self.free):
             raise ValueError("This model ingredient needs a mapped predicate or grid")
+        if self.spec.layout == "paths":
+            self.frontier = [(self.root,)]
+            return
         self.parents = {self.root: None}
         self.costs = {self.root: 0.0}
         if self.spec.layout == "states":
@@ -244,6 +297,10 @@ class GridSearch:
         """The selected cell's g used to cost its children."""
         if self.spec.g_source == "costs":
             return self.costs[node]
+        return self._queued_cost(entry)
+
+    def _queued_cost(self, entry) -> float:
+        """Recover the saved path cost independently of the heap priority."""
         position = 1 + self.spec.fields.index(
             "g" if "g" in self.spec.fields else "neg_g"
         )
@@ -371,36 +428,65 @@ class GridSearch:
         if not self.frontier:
             self.phase = "done"
             return GridTransition("exhausted")
+        if self.selection_limit is not None and self.selections >= self.selection_limit:
+            self.phase = "done"
+            return GridTransition("selection_limit", frontier_size=len(self.frontier))
         entry = self._pop(prefer)
+        walk = entry if self.spec.layout == "paths" else None
         node = entry if self.spec.layout == "states" else entry[-1]
-        if self.spec.goal_timing == "selection" and node == self.goal:
-            self.phase, self.reached_goal = "done", True
-            return GridTransition("goal", node, frontier_size=len(self.frontier))
-        if self.spec.stale == "skip" and entry[0] > self.rank(node):
+        if self.spec.stale == "skip_changed_cost" and entry[0] != self.costs[node]:
             return GridTransition("skip", node, frontier_size=len(self.frontier))
+        if (
+            self.spec.stale == "skip_worse_cost"
+            and self._queued_cost(entry) > self.costs[node] + self.spec.stale_margin
+        ):
+            return GridTransition("skip", node, frontier_size=len(self.frontier))
+        selected_goal = self.spec.goal_timing == "selection" and node == self.goal
+        if (
+            not selected_goal
+            and self.spec.stale == "skip"
+            and entry[0] > self.rank(node)
+        ):
+            return GridTransition("skip", node, frontier_size=len(self.frontier))
+        self.selections += 1
+        if selected_goal:
+            self.phase, self.reached_goal = "done", True
+            self.goal_walk = walk
+            return GridTransition("goal", node, frontier_size=len(self.frontier))
+        base = len(walk) - 1 if walk is not None else self._expansion_cost(entry, node)
+        if self.depth_limit is not None and base >= self.depth_limit:
+            return GridTransition(
+                "depth_cutoff", node, frontier_size=len(self.frontier)
+            )
         generated: list[Cell] = []
         added: list[Cell] = []
         improved: list[Cell] = []
         depths: list[int] = []
-        base = self._expansion_cost(entry, node)
         for di, dj in self.spec.offsets:
             child = (node[0] + di, node[1] + dj)
             if not self.allows_move(node, di, dj):
                 continue
             generated.append(child)
-            candidate = base + self.spec.step_cost(di, dj)
-            known = child in self.parents
-            if known and not (
-                self.spec.relaxation == "improve" and candidate < self.costs[child]
-            ):
-                continue
-            (improved if known else added).append(child)
-            self.parents[child] = node
-            self.costs[child] = candidate
-            self._push(child)
-            depths.append(self.depth(child))
+            if walk is not None:
+                self.frontier.append((*walk, child))
+                added.append(child)
+                depths.append(len(walk))
+            else:
+                candidate = base + self.spec.step_cost(di, dj)
+                known = child in self.parents
+                if known and not (
+                    self.spec.relaxation == "improve" and candidate < self.costs[child]
+                ):
+                    continue
+                (improved if known else added).append(child)
+                self.parents[child] = node
+                self.costs[child] = candidate
+                self._push(child)
+                depths.append(self.depth(child))
             if self.spec.goal_timing == "generation" and child == self.goal:
                 self.phase, self.reached_goal = "done", True
+                if walk is not None:
+                    self.goal_walk = (*walk, child)
                 return GridTransition(
                     "goal_generated",
                     node,
@@ -409,7 +495,7 @@ class GridSearch:
                     tuple(added),
                     tuple(improved),
                     len(self.frontier),
-                    self.depth(node),
+                    len(walk) - 1 if walk is not None else self.depth(node),
                     tuple(depths),
                 )
         return GridTransition(
@@ -420,7 +506,7 @@ class GridSearch:
             tuple(added),
             tuple(improved),
             len(self.frontier),
-            self.depth(node),
+            len(walk) - 1 if walk is not None else self.depth(node),
             tuple(depths),
         )
 
@@ -428,6 +514,8 @@ class GridSearch:
         """Root-to-goal parent path when the goal was reached, otherwise None."""
         if not self.reached_goal:
             return None
+        if self.spec.layout == "paths":
+            return self.goal_walk
         assert self.goal is not None
         cells: list[Cell] = []
         cell: Cell | None = self.goal

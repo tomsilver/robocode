@@ -29,12 +29,13 @@ from typing import Any
 
 import numpy as np
 
-from .grid_engine import GridSearch, GridSpec, grid_features, is_cell
+from .grid_engine import EIGHT, GridSearch, GridSpec, grid_features, is_cell
 from .policy_runner import (
     CallRecord,
     PolicyProgram,
     RunRecord,
     SearchEdit,
+    SelectionGuard,
     Session,
     action_tuple,
     drop_cell_entries,
@@ -42,6 +43,7 @@ from .policy_runner import (
     entry_view,
     plan_attributes,
     same_snapshot,
+    set_queued_cost,
 )
 from .selectors import parse, select
 
@@ -75,9 +77,13 @@ class GridMapping:
     model: str = ""
 
     def __post_init__(self):
-        names = (self.root, self.frontier, self.parents, self.costs)
-        if not all(names) or len(set(names)) != 4:
-            raise ValueError("Grid mappings select four distinct values")
+        if bool(self.parents) != bool(self.costs):
+            raise ValueError("Parent and cost tables must be mapped together")
+        names = (self.root, self.frontier)
+        if self.parents:
+            names += (self.parents, self.costs)
+        if not all(names) or len(set(names)) != len(names):
+            raise ValueError("Grid mapping roles must select distinct values")
         for name in (*names, self.goal):
             if name:
                 parse(name)
@@ -91,8 +97,27 @@ class GridExplanation:
 
     spec: GridSpec
     mapping: GridMapping
+    # A fixed edge depth, or an integer input selected at loop entry on each run.
+    depth_limit: int | str | None = None
+    verify_work: bool = False
+    selection_guard: SelectionGuard | None = None
 
     def __post_init__(self):
+        if (self.spec.layout == "paths") == bool(self.mapping.parents):
+            raise ValueError("A path frontier carries its own parents and depths")
+        if self.selection_guard is not None and not isinstance(
+            self.selection_guard, SelectionGuard
+        ):
+            raise ValueError("Expected a mapped selection counter and budget")
+        if type(self.verify_work) is not bool:
+            raise ValueError("The expansion evidence flag must be boolean")
+        if self.depth_limit is not None:
+            if not self.spec.unit_depths:
+                raise ValueError("A depth limit needs a unit-step worklist")
+            if isinstance(self.depth_limit, str):
+                parse(self.depth_limit)
+            elif type(self.depth_limit) is not int or self.depth_limit < 0:
+                raise ValueError("Expected a nonnegative depth or an input selector")
         if self.spec.needs_goal != bool(self.mapping.goal):
             raise ValueError("A goal is mapped exactly when the ingredients use one")
         if (self.spec.model != "open") != bool(self.mapping.model):
@@ -104,13 +129,38 @@ class GridExplanation:
     def identifier(self) -> str:
         """Stable identity of the entire frozen explanation."""
         return hashlib.sha256(
-            json.dumps(asdict(self), sort_keys=True).encode()
+            json.dumps(explanation_data(self), sort_keys=True).encode()
         ).hexdigest()[:16]
+
+
+def explanation_data(explanation) -> dict:
+    """Omit unused additions so earlier explanations keep their frozen identities."""
+    data = asdict(explanation)
+    if isinstance(explanation, GridExplanation):
+        if not explanation.spec.stale_margin:
+            del data["spec"]["stale_margin"]
+        if explanation.depth_limit is None:
+            del data["depth_limit"]
+        if not explanation.verify_work:
+            del data["verify_work"]
+        if explanation.selection_guard is None:
+            del data["selection_guard"]
+    return data
 
 
 def explanation_from_data(data: dict) -> GridExplanation:
     """Load a declarative explanation, rechecking its restricted ingredients."""
-    return GridExplanation(GridSpec(**data["spec"]), GridMapping(**data["mapping"]))
+    return GridExplanation(
+        GridSpec(**data["spec"]),
+        GridMapping(**data["mapping"]),
+        data.get("depth_limit"),
+        data.get("verify_work", False),
+        (
+            SelectionGuard(**data["selection_guard"])
+            if data.get("selection_guard")
+            else None
+        ),
+    )
 
 
 def grid_predicate(grid, true_means_free: bool):
@@ -129,7 +179,12 @@ def grid_predicate(grid, true_means_free: bool):
     return free
 
 
-def bind(explanation: GridExplanation, values: dict, callables: dict) -> GridSearch:
+def bind(
+    explanation: GridExplanation,
+    values: dict,
+    callables: dict,
+    run: RunRecord | None = None,
+) -> GridSearch:
     """A run's inputs are read once, at its first loop checkpoint."""
     mapping, spec = explanation.mapping, explanation.spec
     goal = select(values, mapping.goal) if mapping.goal else None
@@ -139,13 +194,42 @@ def bind(explanation: GridExplanation, values: dict, callables: dict) -> GridSea
         free = grid_predicate(select(values, mapping.model), spec.model == "grid_free")
     else:
         free = None
-    return GridSearch(spec, select(values, mapping.root), goal, free)
+    limit = explanation.depth_limit
+    if isinstance(limit, str):
+        limit = select(values, limit)
+        if type(limit) is not int:
+            raise ValueError("The mapped depth limit must be an integer")
+    budget = None
+    if explanation.selection_guard is not None:
+        if (
+            run is None
+            or run.selection_guard != explanation.selection_guard
+            or run.selection_limit is None
+            or not run.stable_limit
+        ):
+            raise ValueError("The frozen selection budget needs a stable input")
+        budget = run.selection_limit
+    return GridSearch(
+        spec,
+        select(values, mapping.root),
+        goal,
+        free,
+        depth_limit=limit,
+        selection_limit=budget,
+    )
 
 
 def decode(explanation: GridExplanation, values: dict) -> tuple:
     """Current root, canonical frontier, parents and costs; nothing is computed."""
     mapping, spec = explanation.mapping, explanation.spec
     raw = select(values, mapping.frontier)
+    if spec.layout == "paths":
+        if type(raw) not in (list, deque) or not all(
+            type(walk) in (tuple, list) and walk and all(map(is_cell, walk))
+            for walk in raw
+        ):
+            raise ValueError("A path frontier holds nonempty walks of cells")
+        return select(values, mapping.root), tuple(map(tuple, raw)), {}, {}
     parents = select(values, mapping.parents)
     costs = select(values, mapping.costs)
     if (
@@ -187,7 +271,7 @@ def _same_frontier(observed: tuple, predicted: tuple, spec: GridSpec) -> bool:
     """Same entries; priorities may differ by float rounding only."""
     if observed == predicted:
         return True
-    if len(observed) != len(predicted) or spec.layout == "states":
+    if len(observed) != len(predicted) or spec.layout in ("states", "paths"):
         return False
     if spec.ordered:
         return all(
@@ -246,6 +330,13 @@ def matches(explanation: GridExplanation, engine: GridSearch, values: dict) -> b
     entry (`decode`), so malformed state is still reported as such.
     """
     spec, mapping = explanation.spec, explanation.mapping
+    if explanation.selection_guard is not None:
+        count = select(values, explanation.selection_guard.counter)
+        if type(count) is not int or count != engine.selections:
+            return False
+    if spec.layout == "paths":
+        root, paths, _, _ = decode(explanation, values)
+        return root == engine.root and paths == engine.canonical_frontier()
     raw = select(values, mapping.frontier)
     parents = select(values, mapping.parents)
     costs = select(values, mapping.costs)
@@ -261,6 +352,17 @@ def matches(explanation: GridExplanation, engine: GridSearch, values: dict) -> b
         and (spec.layout != "tagged" or _well_formed_tags(raw))
         and _same_frontier(observed, predicted, spec)
     ):
+        if explanation.verify_work and spec.fields and raw != engine.frontier:
+            # Heap order is immaterial. Pair entries by cell, priority and stored
+            # fields, including duplicate entries for the same cell.
+            key = lambda e: (e[-1], *e[:-1])
+            if any(
+                a[-1] != b[-1]
+                or len(a) != len(b)
+                or not all(_near(x, y) for x, y in zip(a[:-1], b[:-1]))
+                for a, b in zip(sorted(raw, key=key), sorted(engine.frontier, key=key))
+            ):
+                return False
         return (
             select(values, mapping.root) == engine.root
             and _same_parents(parents, engine)
@@ -322,6 +424,10 @@ def abstract_edit(engine: GridSearch, edit: SearchEdit) -> None:
         if edit.cell not in engine.costs or edit.value is None:
             raise ValueError("Cost edit names an unrepresented state")
         engine.costs[edit.cell] = edit.value
+    elif edit.operation == "set_queued_cost":
+        set_queued_cost(engine.frontier, edit)
+    elif edit.operation == "set_selection_budget" and type(edit.value) is int:
+        engine.selection_limit = edit.value
     else:
         raise ValueError("Unknown abstract intervention")
 
@@ -360,7 +466,11 @@ def _selected(explanation: GridExplanation, engine: GridSearch, values) -> Any:
 
 
 def compare_run(
-    explanation: GridExplanation, run: RunRecord, patch: SearchEdit | None = None
+    explanation: GridExplanation,
+    run: RunRecord,
+    patch: SearchEdit | None = None,
+    *,
+    propose_cutoff: bool = False,
 ) -> tuple[dict, GridSearch | None]:
     """Step the engine beside every frame of a run; stop at the first mismatch."""
     result: dict = {
@@ -372,7 +482,20 @@ def compare_run(
     engine: GridSearch | None = None
     transitions: list = []
     step = 0
+    choices = 0
     edited = False
+    scans = (
+        run.scan_visits
+        if explanation.verify_work
+        and (
+            run.scans_tables(explanation.mapping.parents, explanation.mapping.costs)
+            or (
+                explanation.spec.layout == "paths"
+                and run.scans_frontier(explanation.mapping.frontier)
+            )
+        )
+        else None
+    )
 
     def reject(reason: str, values=None, **extra) -> None:
         result.update(status="rejected", reason=reason, step=step, **extra)
@@ -385,7 +508,9 @@ def compare_run(
     try:
         frames = run.capture.frames()
         _, values = next(frames)
-        engine = bind(explanation, values, run.capture.callables)
+        engine = bind(explanation, values, run.capture.callables, run)
+        if explanation.spec.layout == "paths" and scans is None:
+            raise ValueError("Path expansion counts need an observed successor scan")
         if not matches(explanation, engine, values):
             reject("configuration_mismatch", values)
             return result, None
@@ -395,6 +520,12 @@ def compare_run(
                     raise ValueError("Unexpected edit frame")
                 abstract_edit(engine, patch)
                 edited = True
+                if (
+                    patch.operation == "set_selection_budget"
+                    and run.edited_limit != engine.selection_limit
+                ):
+                    reject("edit_correspondence", values)
+                    return result, None
                 if not matches(explanation, engine, values):
                     reject("edit_correspondence", values)
                     return result, None
@@ -402,17 +533,50 @@ def compare_run(
             if engine.phase == "done":
                 reject("step_count", extra_frames=True)
                 return result, None
+            previous_size = len(engine.frontier)
             transition = engine.step(_selected(explanation, engine, values))
             transitions.append(transition)
+            choices += int(
+                previous_size > 1
+                and transition.selected is not None
+                and transition.operation != "skip"
+            )
             step += 1
             if step <= KEEP_RECORDS:
                 result["records"].append(_summary(transition, step, kind))
             if (kind in ENDINGS) != (engine.phase == "done"):
                 reject("step_count", predicted_phase=engine.phase, checkpoint=kind)
-                return result, None
-            if not matches(explanation, engine, values):
+            elif scans is not None and (
+                (transition.expanded is not None) != (step in scans)
+            ):
+                reject(
+                    "expansion_mismatch",
+                    predicted=transition.operation,
+                    observed_scan=step in scans,
+                )
+            elif not matches(explanation, engine, values):
                 reject("configuration_mismatch", values)
-                return result, None
+            else:
+                continue
+            # An unbounded expansion predicted children. The live ordered worklist
+            # only popped the cell. Development can test its depth as a cutoff.
+            if (
+                propose_cutoff
+                and kind == "visit"
+                and transition.expanded is not None
+                and (
+                    (scans is not None and step not in scans)
+                    or len(engine.frontier) > previous_size - 1
+                )
+                and decode(explanation, values)[1]
+                == tuple(engine.frontier[: previous_size - 1])
+            ):
+                result["possible_depth_limit"] = (
+                    transition.expanded_depth
+                    if explanation.spec.layout == "paths"
+                    else int(engine.costs[transition.expanded])
+                )
+            return result, None
         if not run.exited:
             reject("no_termination_checkpoint")
             return result, None
@@ -430,11 +594,29 @@ def compare_run(
         reached_goal=engine.reached_goal,
         features=grid_features(transitions),
     )
+    if scans is not None:
+        result["observed_expansion_events"] = len(scans)
+    if explanation.selection_guard is not None:
+        result.update(
+            selection_budget=engine.selection_limit,
+            selections=engine.selections,
+            selections_with_alternatives=choices,
+        )
+    if engine.depth_limit is not None:
+        result["depth_limit"] = engine.depth_limit
+        result["depth_cutoffs"] = sum(
+            t.operation == "depth_cutoff" for t in transitions
+        )
     return result, engine
 
 
 def choose_edits(
-    explanation: GridExplanation, run: RunRecord, seed: str, count: int
+    explanation: GridExplanation,
+    run: RunRecord,
+    seed: str,
+    count: int,
+    *,
+    guard_margins: tuple = (),
 ) -> list[SearchEdit]:
     """Edit points and edits drawn with a fixed seed from the ordinary run."""
     rng = random.Random(seed)
@@ -456,6 +638,8 @@ def choose_edits(
         if not frontier:
             continue
         operation = wanted[index]
+        if operation == "raise" and not mapping.costs:
+            operation = "drop"
         if operation == "raise":
             cells = frontier if spec.layout == "states" else [e[1] for e in frontier]
             internal = set(parents.values())
@@ -494,9 +678,64 @@ def choose_edits(
             edits.append(
                 SearchEdit(run.site, run.ordinal, index, "clear", mapping.frontier)
             )
-    targeted = _raise_next(explanation, run)
+    targeted = _raise_next(explanation, run) if mapping.costs else None
     if targeted is not None and targeted not in edits:
         edits.append(targeted)
+    if (
+        count
+        and explanation.selection_guard is not None
+        and run.selection_limit is not None
+    ):
+        # A second selection exposes a choice hidden by a root-only budget.
+        # Also allow one selection per immediate neighbor. This exercises the
+        # local move and corner rules beyond the start in root-only programs.
+        for budget in (0, 1 if run.selection_limit == 2 else 2, 1 + len(EIGHT)):
+            if budget != run.selection_limit:
+                edits.append(
+                    SearchEdit(
+                        run.site,
+                        run.ordinal,
+                        0,
+                        "set_selection_budget",
+                        str(explanation.selection_guard.limit),
+                        value=budget,
+                    )
+                )
+    guarded_heap = explanation.selection_guard is not None and spec.layout == "tagged"
+    if explanation.verify_work and (spec.fields or guarded_heap):
+        # Vary queued g while the best-known g and the primary priority stay
+        # fixed. At the single root this neither changes selection nor breaks
+        # heap order. Every fitted interpretation faces the same intervention.
+        _, initial = next(run.capture.frames())
+        root = select(initial, mapping.root)
+        # A legacy heap candidate must face the same stored-cost edits as a
+        # fitted one. A below-best queued cost also tests which g is expanded.
+        directions = spec.fields or ("g",) * (
+            len(select(initial, mapping.frontier)[0]) - 2
+        )
+        values_to_test = {-2.0, 2.0} if guarded_heap else {2.0}
+        # The source and its literal guard margins are fixed across candidates
+        # and episodes. Include both sides even for the no-skip alternative.
+        for margin in {0.0, spec.stale_margin, *guard_margins}:
+            if margin:
+                values_to_test.add(margin)
+            excess = math.nextafter(margin, math.inf)
+            if math.isfinite(excess):
+                values_to_test.add(excess)
+        for value in sorted(values_to_test):
+            fields = tuple(value if f == "g" else -value for f in directions)
+            edits.append(
+                SearchEdit(
+                    run.site,
+                    run.ordinal,
+                    0,
+                    "set_queued_cost",
+                    mapping.frontier,
+                    entry=fields,
+                    cell=root,
+                    value=value,
+                )
+            )
     # Route-changing producer probes need the stored plan; see
     # `policy_causality.detour_edits`.
     return edits
@@ -541,7 +780,11 @@ def _raise_next(explanation: GridExplanation, run: RunRecord) -> SearchEdit | No
 
 def same_frames(ordinary: RunRecord, patched: RunRecord, count: int) -> bool:
     """The first `count` frames of two runs carry identical values."""
-    if ordinary.capture.length < count or patched.capture.length < count:
+    if (
+        ordinary.capture.length < count
+        or patched.capture.length < count
+        or ordinary.selection_limit != patched.selection_limit
+    ):
         return False
     for _, (left, right) in zip(
         range(count), zip(ordinary.capture.frames(), patched.capture.frames())
@@ -727,27 +970,6 @@ def readout_shape(function, cell) -> bool:
         and len(point) == 2
         and all(type(v) is float for v in point)
     )
-
-
-def cell_size(function, cell) -> float | None:
-    """Metres between a cell's read-out point and a neighbouring cell's.
-
-    The policy's own cell-to-point read-out fixes the size of its grid squares, so
-    floor areas can be compared across policies with different grids.
-    """
-    try:
-        x0, y0 = (float(v) for v in function(cell))
-    except ERRORS:
-        return None
-    for di, dj in ((1, 0), (0, 1), (-1, 0), (0, -1)):
-        try:
-            x1, y1 = (float(v) for v in function((cell[0] + di, cell[1] + dj)))
-        except ERRORS:
-            continue
-        size = math.hypot(x1 - x0, y1 - y0)
-        if size > 0:
-            return size
-    return None
 
 
 def link_plan(points: tuple, parents: dict, readout) -> bool:

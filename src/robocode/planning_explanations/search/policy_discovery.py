@@ -19,7 +19,7 @@ import math
 import random
 from collections import deque
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from .grid_engine import (
@@ -33,17 +33,25 @@ from .grid_engine import (
 )
 from .policy_causality import (
     CHAIN_RULES,
-    candidate_templates,
+    Binding,
+    PlanRule,
     check_plan_chain,
     detour_edits,
     finish_chains,
-    propose_rules,
+    plan_bindings,
 )
 from .policy_fit import fit_role
+from .policy_grid_coordinates import (
+    AffineGrid,
+    development_traces,
+    returned_path_rule,
+    waypoint_mapping,
+)
 from .policy_grounding import grounding_summary
 from .policy_grounding_adapters import (
     PROTOCOL,
     EpisodeGrounding,
+    grounding_domain,
     site_groundings,
     validate_rule,
 )
@@ -57,7 +65,7 @@ from .policy_rrt import (
     rrt_from_data,
     rrt_proposals,
 )
-from .policy_rrt_grounding import RRT_RULES, find_proposal
+from .policy_rrt_grounding import RRT_RULES
 from .policy_rrt_plans import (
     TREE_READOUT,
     check_tree_chain,
@@ -70,19 +78,19 @@ from .policy_runner import (
     PolicyProgram,
     RunRecord,
     boolean_grid,
-    observe_episode,
     run_episode,
 )
+from .policy_task_execution import ReturnedPathOutput
 from .policy_verify import (
     ROTATION_COSINE,
     WORLD_SHIFT,
     GridExplanation,
     GridMapping,
-    cell_size,
     check_edit,
     choose_edits,
     compare_run,
     execute_edit,
+    explanation_data,
     explanation_from_data,
     follow_probe,
     link_plan,
@@ -96,7 +104,7 @@ from .policy_worklist import (
     unreadable_reason,
     worklist_signature,
 )
-from .selectors import inventory, parse
+from .selectors import inventory, parse, select
 
 
 def digest(value: dict) -> str:
@@ -123,8 +131,21 @@ def mapping_paths(explanation) -> tuple[str, ...]:
     if isinstance(explanation, RrtExplanation):
         return explanation.mapping.selectors
     m = explanation.mapping
+    bound = explanation.depth_limit if isinstance(explanation.depth_limit, str) else ""
+    counter = explanation.selection_guard.counter if explanation.selection_guard else ""
     return tuple(
-        s for s in (m.root, m.frontier, m.parents, m.costs, m.goal, m.model) if s
+        s
+        for s in (
+            m.root,
+            m.frontier,
+            m.parents,
+            m.costs,
+            m.goal,
+            m.model,
+            bound,
+            counter,
+        )
+        if s
     )
 
 
@@ -214,7 +235,9 @@ WITHHELD = (
 DECISION_STATS = ("squares", "floor", "searches")
 
 
-def decisions(runs: list[dict]) -> tuple[list[dict], int, int]:
+def decisions(
+    runs: list[dict], frozen_parts: dict | None = None
+) -> tuple[list[dict], int, int]:
     """Searching decisions, stuck searches, and calls whose searches all got stuck.
 
     A decision is one policy call. Each supported grid search run counts M = N - 1
@@ -223,9 +246,15 @@ def decisions(runs: list[dict]) -> tuple[list[dict], int, int]:
     (RRT) counts M = the nodes it added to its trees, roots excluded. A run with
     M = 0 is stuck: it never left its start. A searching decision is a
     call with at least one run that got beyond its start; its squares, floor
-    (squares times the square's area, from the plan read-out) and searches are
-    summed over those runs.
+    (cells times the area from each site's physical grid) and searches are summed
+    over those runs. A missing grid leaves the decision's area unknown, including
+    when an older report recorded an unverified cell size from a policy helper.
     """
+    cell_areas = {}
+    for site, part in (frozen_parts or {}).items():
+        rule = part.get("grounding", {}).get("rule", {})
+        if rule.get("kind") == "affine-grid":
+            cell_areas[site] = abs(AffineGrid.from_rule(rule).determinant)
     by_call: dict[int, dict] = {}
     stuck, stuck_calls = 0, set()
     for run in runs:
@@ -243,12 +272,11 @@ def decisions(runs: list[dict]) -> tuple[list[dict], int, int]:
         )
         decision["squares"] += squares
         decision["searches"] += 1
-        size = run.get("cell_size")
-        decision["floor"] = (
-            None
-            if decision["floor"] is None or size is None
-            else decision["floor"] + squares * size * size
-        )
+        area = cell_areas.get(run.get("site"))
+        if area is None or features.get("unit", "square") != "square":
+            decision["floor"] = None
+        elif decision["floor"] is not None:
+            decision["floor"] += squares * area
     return (
         [by_call[call] for call in sorted(by_call)],
         stuck,
@@ -375,6 +403,14 @@ def grid_bindings(runs: list[RunRecord], limits: PolicyLimits) -> tuple[list, di
         pairs = paths(lambda v, r: _one_entry(v, r, (2,)))
         tagged = paths(lambda v, r: _one_entry(v, r, range(3, 8)))
         states = paths(lambda v, r: type(v) in (list, deque) and list(v) == [r])
+        walks = paths(
+            lambda v, r: type(v) in (list, deque)
+            and len(v) == 1
+            and type(v[0]) in (tuple, list)
+            and len(v[0]) == 1
+            and is_cell(v[0][0])
+            and v[0][0] == r
+        )
         # The root's parent entry is None, or absent as in the PDF's algorithm
         # ("store no parent for it").
         parents = [
@@ -409,10 +445,17 @@ def grid_bindings(runs: list[RunRecord], limits: PolicyLimits) -> tuple[list, di
             ("pairs", pairs),
             ("tagged", tagged),
             ("states", states),
+            ("paths", walks),
         ):
             for frontier, (parent, root_parent), cost in itertools.product(
-                frontiers, parents, costs
+                frontiers,
+                [("", "none")] if layout == "paths" else parents,
+                [""] if layout == "paths" else costs,
             ):
+                if layout == "paths" and not all(
+                    r.scans_frontier(frontier) for r in runs
+                ):
+                    continue
                 if len(roles) == limits.bindings:
                     limited = True
                     break
@@ -460,6 +503,7 @@ def grid_specifications(
         "pairs": ("min", "fifo", "lifo"),
         "tagged": ("min",),
         "states": ("fifo", "lifo"),
+        "paths": ("fifo", "lifo"),
     }[layout]
     if fit is None:
         priorities: tuple = (
@@ -496,6 +540,13 @@ def grid_specifications(
     for selection, (priority, heuristic, h_form, h_coef) in itertools.product(
         selections, priorities
     ):
+        stale_rules: tuple[str, ...] = ("reexpand",)
+        if selection == "min":
+            stale_rules += ("skip",)
+            if extra.get("fields"):
+                stale_rules += ("skip_worse_cost",)
+        elif layout == "pairs" and priority == "g":
+            stale_rules += ("skip_changed_cost",)
         for (
             root_priority,
             timing,
@@ -505,9 +556,13 @@ def grid_specifications(
             model,
         ) in itertools.product(
             ("zero",) if priority == "g" else ("zero", "rule"),
-            ("selection", "generation", "none"),
-            ("first", "improve"),
-            ("reexpand", "skip") if selection == "min" else ("reexpand",),
+            (
+                ("selection", "generation")
+                if layout == "paths"
+                else ("selection", "generation", "none")
+            ),
+            ("tree",) if layout == "paths" else ("first", "improve"),
+            stale_rules,
             neighborhoods,
             MODELS,
         ):
@@ -545,7 +600,10 @@ def _model_paths(role: dict, model: str) -> list[str]:
 
 
 def proposals(
-    site: str, roles: list[dict], fits: list[dict] | None = None
+    site: str,
+    roles: list[dict],
+    fits: list[dict] | None = None,
+    guard_margins: tuple = (),
 ) -> Iterator[GridExplanation]:
     """Every bounded ingredient/binding combination; no names are consulted.
 
@@ -558,6 +616,11 @@ def proposals(
         if explanation.identifier not in seen:
             seen.add(explanation.identifier)
             yield explanation
+            if explanation.spec.stale == "skip_worse_cost":
+                for margin in guard_margins:
+                    yield replace(
+                        explanation, spec=replace(explanation.spec, stale_margin=margin)
+                    )
 
 
 def _proposals(site: str, roles: list[dict], fits: list) -> Iterator[GridExplanation]:
@@ -613,6 +676,11 @@ def check_partition(development, validation) -> None:
         raise ValueError("Validation reuses a development episode")
 
 
+def _readout_fields(part: dict) -> dict:
+    """Portable optional readouts. A shared physical chart is stored only once."""
+    return {key: part[key] for key in ("return_projection", "grounding") if key in part}
+
+
 @dataclass(frozen=True)
 class FrozenPolicyBank:
     """Everything fixed before validation: banks, choices and held-out episodes."""
@@ -639,11 +707,11 @@ class FrozenPolicyBank:
             "parts": {
                 site: {
                     "status": part["status"],
-                    "explanations": [asdict(e) for e in part["explanations"]],
+                    "explanations": [explanation_data(e) for e in part["explanations"]],
                     "selected": part["selected"],
                     "readout": part["readout"],
                     "plan_rules": part.get("plan_rules", []),
-                    **({"grounding": part["grounding"]} if "grounding" in part else {}),
+                    **_readout_fields(part),
                 }
                 for site, part in sorted(self.parts.items())
             },
@@ -691,7 +759,7 @@ def load_policy_bank(path: Path) -> FrozenPolicyBank:
             "selected": part["selected"],
             "readout": part["readout"],
             "plan_rules": part["plan_rules"],
-            **({"grounding": part["grounding"]} if "grounding" in part else {}),
+            **_readout_fields(part),
         }
         for site, part in data["parts"].items()
     }
@@ -710,13 +778,15 @@ def load_policy_bank(path: Path) -> FrozenPolicyBank:
 
 
 def _validate_groundings(parts: dict) -> None:
-    """Keep earlier goal evidence out of paired-execution phase summaries."""
+    """Require the same witness criterion in development and validation."""
     for part in parts.values():
+        if "return_projection" in part:
+            validate_rule(part["return_projection"])
         if "grounding" in part:
             if part["grounding"].get("protocol") != PROTOCOL:
                 raise ValueError(
-                    "This frozen bank uses an earlier Check 2 goal criterion. "
-                    "Rediscover it to collect paired task executions."
+                    "This frozen bank uses a different Check 2 criterion. "
+                    "Rerun discovery without --frozen to bind the task goal and collect action witnesses."
                 )
             validate_rule(part["grounding"]["rule"])
 
@@ -773,6 +843,73 @@ def _count_runs(program: PolicyProgram, domain, case) -> tuple[dict, dict, list]
     return counts, producers, [c.action for c in trace.calls]
 
 
+@dataclass
+class GridPlanReadouts:
+    """The point functions and cache rules applicable to one candidate invocation."""
+
+    functions: dict
+    bindings: dict[PlanRule, Binding | str]
+    returned: ReturnedPathOutput | None
+
+    @classmethod
+    def bind(cls, part, call, run, after, engine, development) -> "GridPlanReadouts":
+        """Use frozen choices on validation and retain the binding for every probe."""
+        functions = point_functions(run.capture.callables, after)
+        projection = part.get("return_projection") or part.get("grounding", {}).get(
+            "rule", {}
+        )
+        conversion = projection.get("returned_path_readout")
+        frozen = (
+            None if development else [PlanRule(**r) for r in part.get("plan_rules", ())]
+        )
+        # A returned-route conversion is bound to its actual producer below.
+        # It is a comprehension site, so looking it up as a callable cannot bind it.
+        callable_rules = (
+            None if frozen is None else [r for r in frozen if r.function != conversion]
+        )
+        bindings = {}
+        for attribute in sorted(call.plans_before.keys() | call.plans_after.keys()):
+            points = call.plans_after.get(attribute, ())
+            if points != call.plans_before.get(attribute, ()):
+                bindings.update(
+                    plan_bindings(
+                        attribute,
+                        points,
+                        engine,
+                        functions,
+                        part["readouts"],
+                        frozen=callable_rules,
+                    )
+                )
+        returned = None
+        if conversion and engine.reached_goal:
+            chart = AffineGrid.from_rule(projection)
+            returned = ReturnedPathOutput.match(
+                part, call, run, after, engine.path(), chart, conversion, development
+            )
+            if returned is not None and (frozen is None or returned.rule in frozen):
+                functions[conversion] = returned.point
+                points = call.plans_after[returned.attribute]
+                if points != call.plans_before.get(returned.attribute):
+                    # The verified return already supplies both endpoints and the
+                    # exact tail. No inverse fit of the stored coordinates is needed.
+                    bindings[returned.rule] = Binding(
+                        0, returned.cells[-1], points[len(returned.cells) :]
+                    )
+        return cls(functions, bindings, returned)
+
+    def freeze(self, part, selected) -> None:
+        """Keep selected plan rules and any directly witnessed output of a survivor."""
+        templates = list(self.bindings) if selected else []
+        if self.returned is not None:
+            templates.append(self.returned.rule)
+            name = self.returned.rule.function
+            if name not in part["readouts"]:
+                part["readouts"].append(name)
+        for template in templates:
+            template.freeze(part)
+
+
 class EpisodeAnalyzer:
     """Online, per-call analysis; each call's frames are released afterwards.
 
@@ -796,19 +933,6 @@ class EpisodeAnalyzer:
         self.executions: dict = {}
         self.replays: list = []
         self.ignored: dict[str, frozenset] = {}
-        self.cell_sizes: dict[str, float] = {}
-
-    def _cell_size(self, site: str, tree: GridSearch, functions: dict) -> float | None:
-        """Metres per grid square, from the part's plan read-out (kept once found)."""
-        if site not in self.cell_sizes:
-            for name in self.parts[site].get("readouts", []):
-                size = (
-                    cell_size(functions[name], tree.root) if name in functions else None
-                )
-                if size:
-                    self.cell_sizes[site] = size
-                    break
-        return self.cell_sizes.get(site)
 
     def __call__(self, call: CallRecord, policy, state, extra, after) -> None:
         self.actions.append(call.action)
@@ -818,13 +942,8 @@ class EpisodeAnalyzer:
             for part in self.parts.values():
                 if part["status"] not in SEARCH_PARTS:
                     continue
-                # The two lists may be one object; extend each list only once.
-                lists = [part["readouts"]]
-                candidates = part.get("readout_candidates")
-                if candidates is not None and candidates is not part["readouts"]:
-                    lists.append(candidates)
-                for names in lists:
-                    names.extend(n for n in arrays if n not in names)
+                names = part["readouts"]
+                names.extend(n for n in arrays if n not in names)
         # Replays stop when a recognised search runs again. An unknown loop does
         # not stop them: if it replaces the cache, the replay's cache check stops
         # it, and the plan-only and restoration controls test mediation anyway.
@@ -836,7 +955,7 @@ class EpisodeAnalyzer:
         statuses = set()
         unexplained = False
         for run in call.runs:
-            entry, tree = self._run(call, run, (policy, state, extra), after)
+            entry, tree, readouts = self._run(call, run, (policy, state, extra), after)
             entry["index"] = len(self.runs)
             self.runs.append(entry)
             statuses.add(entry["part_status"])
@@ -847,11 +966,9 @@ class EpisodeAnalyzer:
                 and entry["part_status"] != "not_search_shaped"
             )
             if isinstance(tree, GridSearch):
-                functions = point_functions(run.capture.callables, after)
-                entry["cell_size"] = self._cell_size(entry["site"], tree, functions)
-                trees.append((entry, tree, functions))
+                assert readouts is not None
+                trees.append((entry, tree, readouts))
             elif tree is not None:
-                entry["cell_size"] = None
                 sampled_trees.append((entry, tree))
         self._versions(call, trees, after, unexplained, sampled_trees)
         if call.method == "get_action":
@@ -861,7 +978,9 @@ class EpisodeAnalyzer:
             run.capture.release()
         self.executions.clear()
 
-    def _run(self, call, run, before, after) -> tuple[dict, object]:
+    def _run(
+        self, call, run, before, after
+    ) -> tuple[dict, object, GridPlanReadouts | None]:
         index = self.part_index.get(run.site, 0)
         self.part_index[run.site] = index + 1
         part = self.parts.get(run.site)
@@ -897,53 +1016,53 @@ class EpisodeAnalyzer:
                     )
                     shaped = False
             entry["status"] = "not_search_shaped" if shaped else "unresolved"
-            return entry, None
+            return entry, None, None
         engines = {}
         for explanation in part["explanations"]:
             result, engine = compare(explanation, run)
             entry["explanations"][explanation.identifier] = result
             if engine is not None:
                 engines[explanation.identifier] = (explanation, engine)
+        development = self.phase == "development"
+        readouts = {
+            i: GridPlanReadouts.bind(part, call, run, after, engine, development)
+            for i, (_, engine) in engines.items()
+            if isinstance(engine, GridSearch)
+        }
         if index in self.sampled.get(run.site, ()):
             entry["probed"] = True
             if sampling(part):
                 self._probe_tree(call, run, before, entry, engines)
             else:
-                self._probe(call, run, before, after, entry, engines)
-        if "grounding" in part:
-            survivors = {
-                i: pair
-                for i, pair in engines.items()
-                if entry["explanations"][i]["status"] == "supported"
-            }
+                self._probe(call, run, before, entry, engines, readouts)
+        survivors = {
+            i: pair
+            for i, pair in engines.items()
+            if entry["explanations"][i]["status"] == "supported"
+        }
+        selected = part["selected"] or next(iter(survivors), None)
+        if development:
+            for identifier, bound in readouts.items():
+                if identifier in survivors:
+                    bound.freeze(part, identifier == selected)
+        if survivors and "grounding" in part:
             assert self.grounding is not None
             binding = part["grounding"]
+            mapping = waypoint_mapping(part, run, call)
+            if mapping is not None:
+                entry["waypoint_mapping"] = mapping
             results = self.grounding.check(
                 binding["rule"],
                 survivors,
                 start_trees=binding.get("start_trees"),
                 development=self.phase == "development",
-            )
-            self.grounding.schedule(
-                part,
-                call,
-                run,
-                before[1],
-                after,
-                survivors,
-                results,
-                self.phase == "development",
+                defer_witnesses=True,
+                site=run.site,
+                call_index=call.index,
+                model_points=run.capture.model_points,
             )
             for identifier, evidence in results.items():
                 entry["explanations"][identifier]["environment"] = evidence
-        selected = part["selected"]
-        if selected is None:
-            supported = [
-                i
-                for i, r in entry["explanations"].items()
-                if r["status"] == "supported"
-            ]
-            selected = supported[0] if supported else None
         chosen = entry["explanations"].get(selected) if selected else None
         entry["selected"] = selected
         if chosen is None:
@@ -956,33 +1075,25 @@ class EpisodeAnalyzer:
                 features=chosen["features"],
                 reached_goal=chosen["reached_goal"],
             )
-            return entry, engines[selected][1]
-        return entry, None
+            return entry, engines[selected][1], readouts.get(selected)
+        return entry, None, None
 
-    def _probe(self, call, run, before, after, entry, engines) -> None:
+    def _probe(self, call, run, before, entry, engines, readouts) -> None:
         seed = f"{self.phase}:{self.case}:{call.index}:{run.site}:{run.ordinal}"
         executed: dict = {}
-        part = self.parts[run.site]
-        plans = {
-            a: v
-            for a, v in call.plans_after.items()
-            if v and v != call.plans_before.get(a)
-        }
-        templates = (
-            part.get("plan_rules", [])
-            if self.phase == "validation"
-            else candidate_templates(plans, part["readouts"])
-        )
         for identifier, (explanation, engine) in engines.items():
             result = entry["explanations"][identifier]
             records = []
             runtime = []
-            edits = choose_edits(explanation, run, seed, self.limits.edits_per_run)
-            # The stored plan is read with the policy as the call left it.
-            functions = point_functions(run.capture.callables, after)
-            for edit in detour_edits(
-                explanation, run, engine, plans, templates, functions
-            ):
+            edits = choose_edits(
+                explanation,
+                run,
+                seed,
+                self.limits.edits_per_run,
+                guard_margins=self.program.sites[run.site].get("guard_margins", ()),
+            )
+            bound = readouts[identifier]
+            for edit in detour_edits(explanation, run, engine, bound.bindings.values()):
                 if edit not in edits:
                     edits.append(edit)
             for edit in edits:
@@ -1041,11 +1152,23 @@ class EpisodeAnalyzer:
                 continue
             links: dict[str, int] = {}
             producer = None
-            for entry, tree, functions in trees:
+            for entry, tree, bound in trees:
+                output = bound.returned
                 for name in self.parts[entry["site"]]["readouts"]:
-                    if name in functions and link_plan(
-                        new, tree.parents, functions[name]
-                    ):
+                    if name not in bound.functions:
+                        continue
+                    if output is not None and name == output.rule.function:
+                        linked = attribute == output.attribute
+                    elif tree.spec.layout == "paths":
+                        linked = any(
+                            rule.attribute == attribute
+                            and rule.function == name
+                            and isinstance(binding, Binding)
+                            for rule, binding in bound.bindings.items()
+                        )
+                    else:
+                        linked = link_plan(new, tree.parents, bound.functions[name])
+                    if linked:
                         links.setdefault(name, entry["index"])
                         producer = entry["index"]
             for entry, engine in sampled:
@@ -1079,26 +1202,32 @@ class EpisodeAnalyzer:
                 "unlinked_search_in_call": bool(sampled) and producer is None,
                 "copied_from": copied_from,
             }
-            for entry, engine, functions in trees:
+            for entry, engine, bound in trees:
                 part = self.parts[entry["site"]]
-                if self.phase == "development":
-                    rules = part.setdefault("plan_rules", [])
-                    for rule in propose_rules(
-                        attribute, new, engine, functions, part["readouts"]
-                    ):
-                        if rule not in rules:
-                            rules.append(rule)
                 explanation = next(
                     e for e in part["explanations"] if e.identifier == entry["selected"]
                 )
                 runtime = self.executions.get(
                     (entry["site"], entry["ordinal"], entry["selected"]), []
                 )
-                for rule in part.get("plan_rules", []):
-                    if rule["attribute"] != attribute:
+                for rule, binding in bound.bindings.items():
+                    if rule.attribute != attribute:
                         continue
+                    output = bound.returned
                     chain, replays = check_plan_chain(
-                        rule, new, engine, functions, explanation, runtime, after
+                        rule,
+                        binding,
+                        new,
+                        engine,
+                        bound.functions.get(rule.function),
+                        explanation,
+                        runtime,
+                        after,
+                        returned=(
+                            output
+                            if output is not None and rule == output.rule
+                            else None
+                        ),
                     )
                     chain["producer"] = entry["index"]
                     version["chains"].append(chain)
@@ -1185,10 +1314,7 @@ def analyze_episode(
         domain,
         case,
         instrumented=False,
-        after_state=grounding.observe if grounding and needs_trials else None,
     )
-    if grounding and needs_trials:
-        grounding.collect(case, parts)
     counts, producers, counted = _count_runs(program, domain, case)
     analyzer = EpisodeAnalyzer(program, domain, parts, case, phase, limits, grounding)
     analyzer.sampled = _sample_runs(counts, producers, phase, case, limits.probed_runs)
@@ -1197,13 +1323,14 @@ def analyze_episode(
         domain,
         case,
         after_call=analyzer,
+        after_state=grounding.observe if grounding and needs_trials else None,
         before_call=grounding.capture_input if grounding and needs_trials else None,
     )
     actions = [c.action for c in plain.calls]
     if actions != counted or actions != analyzer.actions:
         raise AssertionError("Observation changed the policy's actions")
     if grounding:
-        grounding.finish_executions(program, case)
+        grounding.finish_witnesses(case, parts)
     finish_chains(analyzer.history)
     # Rotation identifies cache consumers; the followed version's chain evidence
     # says whether that cache is known to come from search.
@@ -1267,7 +1394,7 @@ def _mean(values: list[dict], key: str) -> float | None:
     return sum(float(v[key]) for v in values) / len(values)
 
 
-def account(episode: dict) -> dict:
+def account(episode: dict, frozen_parts: dict | None = None) -> dict:
     """Per-part tables plus the program row, combined by what each number means."""
     parts: dict[str, dict] = {}
     for run in episode["runs"]:
@@ -1312,7 +1439,7 @@ def account(episode: dict) -> dict:
     ]
     complete = all(r["status"] == "supported" for r in search_runs)
     supported = [r for r in search_runs if r["status"] == "supported"]
-    found, stuck, stuck_calls = decisions(search_runs)
+    found, stuck, stuck_calls = decisions(search_runs, frozen_parts)
     calls = episode["calls"]
     categories = {
         name: sum(c["category"] == name for c in calls) for name in CALL_CATEGORIES
@@ -1379,6 +1506,10 @@ def account(episode: dict) -> dict:
         for key in WITHHELD:
             program[f"explained_only_{key}"] = program[key]
             program[key] = None
+        program["explained_only_stuck_searches"] = stuck
+        program["stuck_searches"] = None
+        # An unknown run could take an otherwise stuck call beyond the root.
+        program["stuck_calls"] = None
     return {"parts": parts, "program": program}
 
 
@@ -1463,7 +1594,7 @@ def _bank_parts(bank_parts: dict) -> dict:
             "selected": part["selected"],
             "readouts": [part["readout"]] if part["readout"] else [],
             "plan_rules": part.get("plan_rules", []),
-            **({"grounding": part["grounding"]} if "grounding" in part else {}),
+            **_readout_fields(part),
         }
         for site, part in bank_parts.items()
     }
@@ -1525,8 +1656,99 @@ def _discover_sampling(
         "explanations": survivors,
         "selected": None,
         "readouts": [],
-        "readout_candidates": [],
     }
+
+
+def _ordinary_grid(
+    explanation: GridExplanation, runs: list[RunRecord], limits: PolicyLimits
+) -> tuple[bool, list[str | int]]:
+    """Test every ordinary run, proposing bounds only from witnessed cutoffs."""
+    can_refine = explanation.depth_limit is None and explanation.spec.unit_depths
+    bounds: set[int] = set()
+    common_inputs: set[str] | None = None
+    for run in runs:
+        result, _ = compare_run(explanation, run, propose_cutoff=can_refine)
+        if result["status"] == "supported":
+            continue
+        if "possible_depth_limit" not in result:
+            return False, []
+        bound = result["possible_depth_limit"]
+        bounds.add(bound)
+        _, entry = next(run.capture.frames())
+        values, _ = inventory(entry, limits.mapping_depth, limits.selectors)
+        inputs = {path for path, v in values.items() if type(v) is int and v == bound}
+        common_inputs = inputs if common_inputs is None else common_inputs & inputs
+    if not bounds:
+        return True, []
+    choices: list[str | int] = sorted(common_inputs or ())
+    if len(bounds) == 1:
+        choices.extend(bounds)
+    return False, choices
+
+
+def _grid_survivors(
+    explanations: Iterator[GridExplanation],
+    runs: list[RunRecord],
+    limits: PolicyLimits,
+    audit: dict,
+    record: dict,
+) -> list[GridExplanation]:
+    survivors: list[GridExplanation] = []
+    guard = runs[0].selection_guard
+    cutoffs = []
+    if guard is not None:
+        # A nonempty worklist stopped at the source's counter guard. Freeze
+        # its input selector; the bound may differ on each new invocation.
+        for run in runs:
+            if (
+                run.selection_guard != guard
+                or run.selection_limit is None
+                or not run.stable_limit
+            ):
+                guard = None
+                break
+            kind, last = deque(run.capture.frames(), maxlen=1)[0]
+            if kind == "exit" and last.get(guard.counter) == run.selection_limit:
+                cutoffs.append(last)
+
+    def bounded_frontier(path: str) -> bool:
+        for frame in cutoffs:
+            try:
+                work = select(frame, path)
+            except (KeyError, TypeError, IndexError, ValueError):
+                continue
+            if type(work) in (list, deque) and work:
+                return True
+        return False
+
+    for base in explanations:
+        if guard and bounded_frontier(base.mapping.frontier):
+            base = replace(base, selection_guard=guard)
+        if (
+            base.spec.fields
+            or base.spec.layout == "paths"
+            or runs[0].scans_tables(base.mapping.parents, base.mapping.costs)
+        ):
+            base = replace(base, verify_work=True)
+        pending = [base]
+        matched_input = False
+        while pending:
+            candidate = pending.pop()
+            # Prefer a verified per-run input to a duplicate fixed literal.
+            if matched_input and type(candidate.depth_limit) is int:
+                continue
+            if audit["tested"] >= limits.candidates:
+                audit["candidate_budget"] = True
+                return survivors
+            audit["tested"] += 1
+            record["tested"] += 1
+            accepted, bounds = _ordinary_grid(candidate, runs, limits)
+            if accepted:
+                survivors.append(candidate)
+                matched_input = matched_input or isinstance(candidate.depth_limit, str)
+            else:
+                pending.extend(replace(base, depth_limit=b) for b in reversed(bounds))
+    return survivors
 
 
 def discover_policy(
@@ -1541,7 +1763,9 @@ def discover_policy(
     """Bank every part on development episodes; held-out episodes stay unexecuted."""
     development, validation = tuple(development), tuple(validation)
     check_partition(development, validation)
-    traces = {case: observe_episode(program, domain, case) for case in development}
+    traces, inputs = development_traces(
+        program, domain, development, probe_inputs=groundings != {}
+    )
     runs: dict[str, list[RunRecord]] = {}
     for trace in traces.values():
         for call in trace.calls:
@@ -1578,7 +1802,6 @@ def discover_policy(
             unbound.append(site)
             parts[site] = {"status": "not_search_shaped", "explanations": []}
             continue
-        survivors = []
         # Numbers for the fixed algorithm, proposed from development runs only.
         fits = [fit_role(role, runs[site]) for role in roles]
         record["fitted"] = [
@@ -1591,17 +1814,13 @@ def discover_policy(
             }
             for fit in fits
         ]
-        for explanation in proposals(site, roles, fits):
-            if audit["tested"] >= limits.candidates:
-                audit["candidate_budget"] = True
-                break
-            audit["tested"] += 1
-            record["tested"] += 1
-            if all(
-                compare(explanation, run)[0]["status"] == "supported"
-                for run in runs[site]
-            ):
-                survivors.append(explanation)
+        survivors = _grid_survivors(
+            proposals(site, roles, fits, program.sites[site].get("guard_margins", ())),
+            runs[site],
+            limits,
+            audit,
+            record,
+        )
         record["ordinary_survivors"] = len(survivors)
         readouts = sorted({name for role in roles for name in role["readouts"]})
         parts[site] = {
@@ -1609,7 +1828,6 @@ def discover_policy(
             "explanations": survivors,
             "selected": None,
             "readouts": readouts,
-            "readout_candidates": readouts,
         }
     # Loops without a binding are scanned once every bound part is known.
     for site in unbound:
@@ -1622,22 +1840,31 @@ def discover_policy(
         reason = unreadable_reason(signature)
         audit["parts"][site].update(worklist=signature, unreadable=reason)
         parts[site]["status"] = UNREADABLE if reason else "not_search_shaped"
-    groundings = site_groundings(program, domain, parts, runs, groundings)
-    del traces, runs
+    projections = {
+        site: returned_path_rule(runs[site])
+        for site, part in parts.items()
+        if part["status"] == "search"
+        and isinstance(part["explanations"][0], GridExplanation)
+    }
+    groundings = site_groundings(
+        program, domain, parts, runs, groundings, projections, inputs
+    )
+    for site, projection in projections.items():
+        # Attribution can use the observed conversion even with Check 2 disabled
+        # or with a different physical interpretation supplied by the domain.
+        if (
+            "returned_path_readout" in projection
+            and "returned_path_readout" not in groundings.get(site, {})
+        ):
+            parts[site]["return_projection"] = projection
+    del traces, runs, inputs
     for site, rule in groundings.items():
         grounding = {"protocol": PROTOCOL, "rule": rule}
-        if rule["kind"] in RRT_RULES:
-            grounding["proposals"] = {
-                e.identifier: asdict(driver)
-                for e in parts[site].get("explanations", [])
-                if isinstance(e, RrtExplanation)
-                and (driver := find_proposal(program, e)) is not None
-            }
-            if any(
-                isinstance(e, RrtExplanation) and e.spec.trees == 2
-                for e in parts[site].get("explanations", [])
-            ):
-                grounding["start_trees"] = {}
+        if rule["kind"] in RRT_RULES and any(
+            isinstance(e, RrtExplanation) and e.spec.trees == 2
+            for e in parts[site].get("explanations", ())
+        ):
+            grounding["start_trees"] = {}
         parts[site]["grounding"] = grounding
     # Paired edits, grounding and plan links on development.
     analyses = [
@@ -1672,13 +1899,12 @@ def discover_policy(
         pick = _first_best if sampling(part) else _best
         part["selected"] = pick(means) if means else None
         if "grounding" in part:
-            for key in ("proposals", "rrt_outputs", "start_trees"):
-                if key in part["grounding"]:
-                    part["grounding"][key] = {
-                        i: binding
-                        for i, binding in part["grounding"][key].items()
-                        if i in means
-                    }
+            if "start_trees" in part["grounding"]:
+                part["grounding"]["start_trees"] = {
+                    i: side
+                    for i, side in part["grounding"]["start_trees"].items()
+                    if i in means
+                }
             dev = grounding_summary(analyses, site, means)
             grounded = {
                 i: score
@@ -1696,7 +1922,7 @@ def discover_policy(
                 if v["producer"] is not None
                 and a["runs"][v["producer"]]["site"] == site
             )
-            for name in part["readout_candidates"]
+            for name in part["readouts"]
         }
         audit["parts"][site]["readout_links"] = counts
         best = _best(counts) if counts else ""
@@ -1710,13 +1936,13 @@ def discover_policy(
             "selected": p.get("selected"),
             "readout": p.get("readout", ""),
             "plan_rules": p.get("plan_rules", []),
-            **({"grounding": p["grounding"]} if "grounding" in p else {}),
+            **_readout_fields(p),
         }
         for site, p in parts.items()
     }
     audit["development"] = []
     for analysis in analyses:
-        episode = {"case": analysis["case"], "accounting": account(analysis)}
+        episode = {"case": analysis["case"], "accounting": account(analysis, frozen)}
         if groundings:
             episode["environment_trials"] = analysis["environment_trials"]
             episode["grounding_runs"] = [
@@ -1736,7 +1962,7 @@ def discover_policy(
         audit["development"].append(episode)
     return FrozenPolicyBank(
         program.digest,
-        domain.describe(),
+        grounding_domain(domain),
         development,
         validation,
         frozen,
@@ -1752,7 +1978,7 @@ def validate_policy(program: PolicyProgram, domain, bank: FrozenPolicyBank) -> d
     _validate_groundings(bank.parts)
     if (
         any("grounding" in p for p in bank.parts.values())
-        and domain.describe() != bank.domain
+        and grounding_domain(domain) != bank.domain
     ):
         raise ValueError("Frozen grounding belongs to a different physical domain")
     parts = _bank_parts(bank.parts)
@@ -1761,7 +1987,7 @@ def validate_policy(program: PolicyProgram, domain, bank: FrozenPolicyBank) -> d
         episode = analyze_episode(
             program, domain, parts, case, "validation", bank.limits
         )
-        episode["accounting"] = account(episode)
+        episode["accounting"] = account(episode, bank.parts)
         episodes.append(episode)
     statuses = {}
     for site, part in bank.parts.items():

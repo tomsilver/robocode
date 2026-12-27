@@ -9,8 +9,10 @@ import copy
 import json
 import math
 import random
+from collections.abc import Callable, Sequence
+from operator import itemgetter
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, ClassVar
 
 if TYPE_CHECKING:
     from relational_structs import ObjectCentricState
@@ -21,6 +23,12 @@ POLICIES = Path(__file__).with_name("policies")
 # uses new seeds, including counts above the policy author's design counts.
 DEVELOPMENT = ((1, 0), (3, 1), (5, 2))
 VALIDATION = ((3, 100), (15, 101), (20, 102))
+
+
+def physical_observation(domain: Any, state: Any) -> Any:
+    """Read the same domain coordinates for input probes and simulator witnesses."""
+    read = getattr(domain, "grounding_observation", None) or domain.robot_xy
+    return read(state)
 
 
 def _axis_proposals(low, high):
@@ -43,6 +51,10 @@ class DiscWorld:
     action_space = None
     observation_space = None
     radius = 0.05
+    # Explicit simulator target, in the same coordinates as the robot observation.
+    task_target_point: ClassVar[Callable[[dict], Sequence[float]] | None] = itemgetter(
+        "goal"
+    )
 
     def __init__(self) -> None:
         self.state: dict = {}
@@ -115,6 +127,11 @@ class DiscWorld:
     def robot_xy(state) -> tuple[float, float]:
         """Declared robot position."""
         return float(state["robot"][0]), float(state["robot"][1])
+
+    @staticmethod
+    def set_robot_xy(state, point) -> None:
+        """Change only the robot position in a copied planning input."""
+        state["robot"] = list(point)
 
     @staticmethod
     def planar(action) -> tuple[float, float]:
@@ -195,6 +212,12 @@ class KinderDomain:
         """Declared robot base position."""
         robot = list(state.get_objects(self.robot_type))[0]
         return float(state.get(robot, "x")), float(state.get(robot, "y"))
+
+    def set_robot_xy(self, state, point) -> None:
+        """Change only base x/y in a copied object-centric planning input."""
+        robot = list(state.get_objects(self.robot_type))[0]
+        state.set(robot, "x", point[0])
+        state.set(robot, "y", point[1])
 
     @staticmethod
     def planar(action) -> tuple[float, float]:

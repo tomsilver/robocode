@@ -13,15 +13,17 @@ per-iteration changes) so a 2,000-cell search does not cost 2,000 full copies.
 import ast
 import builtins
 import copy
+import dataclasses
 import hashlib
 import heapq
+import inspect
 import json
 import random
 import sys
 import time as real_time
 import types
 from collections import Counter, deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import compress, islice
@@ -30,7 +32,8 @@ from typing import Any
 
 import numpy as np
 
-from .selectors import locate, path_steps
+from .grid_engine import is_cell
+from .selectors import locate, parse, path_steps
 
 
 class UnsupportedProgram(ValueError):
@@ -638,6 +641,40 @@ def policy_callable(value) -> bool:
 
 
 @dataclass(frozen=True)
+class SelectionGuard:
+    """A loop counter compared with a literal or a scalar input."""
+
+    counter: str
+    limit: str | int
+
+    def __post_init__(self):
+        if not self.counter.isidentifier() or self.counter.startswith("__"):
+            raise ValueError("A selection counter must be a local variable")
+        if isinstance(self.limit, str):
+            path_steps(self.limit)
+        elif type(self.limit) is not int or self.limit < 0:
+            raise ValueError("Expected a nonnegative selection budget")
+
+    def input_value(self, values: dict) -> int | None:
+        """Read plain data only, including inherited class constants."""
+        if isinstance(self.limit, int):
+            return self.limit
+        name, steps = path_steps(self.limit)
+        value: Any = values.get(name)
+        for kind, key in steps:
+            if kind == "attr" and own_object(value):
+                value = inspect.getattr_static(value, str(key), None)
+            elif kind == "item" and type(value) in (tuple, list, dict):
+                try:
+                    value = value[key]
+                except (KeyError, IndexError, TypeError):
+                    return None
+            else:
+                return None
+        return value if type(value) is int and value >= 0 else None
+
+
+@dataclass(frozen=True)
 class SearchEdit:
     """A declared live edit at one loop checkpoint of one run inside a call."""
 
@@ -648,8 +685,33 @@ class SearchEdit:
     selector: str
     entry: tuple | None = None
     cell: tuple | None = None
-    value: float | None = None
+    value: int | float | None = None
     heap: bool = True
+
+
+@dataclass(frozen=True)
+class ProjectedPath:
+    """Actual cells and their corresponding waypoint objects from one comprehension."""
+
+    site: str
+    cells: tuple
+    points: tuple
+    attribute: str | None = None
+
+    def pairs(self) -> Iterator[tuple]:
+        """Each returned cell and its corresponding observed waypoint."""
+        return zip(self.cells, self.points, strict=True)
+
+    def stored_in(self, value, *, require_identity: bool = True) -> bool:
+        """Geometry compares waypoint values. Plan delivery requires the same objects."""
+        if type(value) not in (list, tuple) or len(value) not in (
+            len(self.points),
+            len(self.points) + 1,
+        ):
+            return False
+        if require_identity:
+            return all(a is b for a, b in zip(self.points, value))
+        return self.points == tuple(value[: len(self.points)])
 
 
 class RunCapture:
@@ -669,6 +731,11 @@ class RunCapture:
     def __init__(self) -> None:
         self.records: list[tuple[str, dict]] = []
         self.callables: dict[str, Callable] = {}
+        self.returned_cell_path = False
+        self.projected_paths: list[ProjectedPath] = []
+        # (Predicate selector, conversion call site) -> observed cell centres.
+        # None records a counterexample to a stable, single-valued readout.
+        self.model_points: dict[tuple[str, str], dict[tuple, tuple] | None] = {}
         self._previous: dict[str, Any] = {}
         # Values outside the snapshot language must not look like absent state.
         # Accumulate names over the run, including containers lost in later frames.
@@ -1134,6 +1201,8 @@ class RunCapture:
         self.replaced.clear()
         self.members.clear()
         self.random_changes.clear()
+        self.projected_paths.clear()
+        self.model_points.clear()
 
 
 @dataclass
@@ -1158,6 +1227,24 @@ class RunRecord:
     # once: each value as it stood when the name was set again (the last one
     # still live), recorded at the next checkpoint as `name@0`, `name@1`, ...
     bindings: dict = field(default_factory=dict)
+    # A directly observed successor scan, linked by the tables it alone writes.
+    scan_tables: tuple = ()
+    scan_visits: set[int] | None = None
+    selection_guard: SelectionGuard | None = None
+    selection_limit: int | None = None
+    edited_limit: int | None = None
+    stable_limit: bool = True
+
+    def scans_tables(self, parents: str, costs: str) -> bool:
+        """The terminal inner loop writes both mapped tables."""
+        return bool(parents and costs) and any(
+            parse(parents) in group and parse(costs) in group
+            for group in self.scan_tables
+        )
+
+    def scans_frontier(self, frontier: str) -> bool:
+        """The observed successor loop appends to this path frontier."""
+        return (parse(frontier),) in self.scan_tables
 
     def take_bindings(self) -> dict[str, tuple]:
         """The pass's bound values that are points, by `name@k`; then forget them."""
@@ -1171,6 +1258,24 @@ class RunRecord:
             )
         self.bindings = {}
         return found
+
+
+@dataclass
+class ReturnedCellPath:
+    """A returned grid route and the loop invocation that first returned it."""
+
+    source: list | tuple
+    cells: tuple
+    producer: RunRecord | None
+    enclosing: frozenset[int]
+
+    def unchanged(self, value) -> bool:
+        """Check the container and each cell object in order."""
+        return (
+            value is self.source
+            and len(value) == len(self.cells)
+            and all(a is b for a, b in zip(value, self.cells))
+        )
 
 
 class Session:
@@ -1196,8 +1301,15 @@ class Session:
         # A re-executed call starts from its original call's clock reading.
         self.clock = clock
         self.runs: list[RunRecord] = []
+        # Boundary probes read the mapped root at the first iteration.
+        self.on_first_visit: Callable[[RunRecord, dict], None] | None = None
+        self.on_input_cell: Callable | None = None
         # Check 2 may replace one finished search result before its caller reads it.
         self.on_loop_exit: Callable[[RunRecord, dict], None] | None = None
+        self.on_loop_result: Callable | None = None
+        # Keep the actual container alive until the end of this call. Equal paths
+        # returned by different searches must never acquire each other's readouts.
+        self.returned_paths: dict[int, ReturnedCellPath] = {}
         self.on_method_exit: Callable[[], None] | None = None
         self.proposal_override: tuple[str, int, Callable] | None = None
         self.stack: list[str] = []
@@ -1242,6 +1354,137 @@ class Recorder:
     def __init__(self) -> None:
         self.sessions: list[Session] = []
         self.random = RandomWatch()
+
+    def _enclosing_runs(self, run: RunRecord) -> frozenset[int]:
+        """Earlier loop tokens in the policy frames actually making this call.
+
+        For `return helper()` the caller's exit checkpoint has already fired when
+        the helper returns. Its token is still in that invocation's Python frame.
+        """
+        enclosing: set[int] = set()
+        frame: types.FrameType | None = sys._getframe(1)
+        while frame is not None:
+            if frame.f_globals.get(RECORDER) is self:
+                enclosing.update(
+                    id(token)
+                    for token in frame.f_locals.values()
+                    if type(token) is RunRecord
+                    and token.started_after[0] < run.started_after[0]
+                )
+            frame = frame.f_back
+        return frozenset(enclosing)
+
+    def loop_result(self, run: RunRecord | None, value):
+        """Observe or replace the value of a return inside this exact loop run."""
+        if run is None:
+            return value
+        session = self.sessions[-1]
+        if session.on_loop_result is not None:
+            value = session.on_loop_result(run, value)
+        if (session.capture or session.on_loop_result is not None) and type(value) in (
+            list,
+            tuple,
+        ):
+            previous = session.returned_paths.get(id(value))
+            if previous is not None and (
+                id(run) not in previous.enclosing or not previous.unchanged(value)
+            ):
+                previous.producer = None
+            if value and all(is_cell(c) for c in value):
+                run.capture.returned_cell_path = True
+                if previous is None:
+                    session.returned_paths[id(value)] = ReturnedCellPath(
+                        value, tuple(value), run, self._enclosing_runs(run)
+                    )
+        return value
+
+    def projected_path(self, site: str, source, points: list) -> list:
+        """Associate a one-to-one mapping with the loop that returned its input."""
+        if self.sessions:
+            found = self.sessions[-1].returned_paths.get(id(source))
+            if found is not None and found.producer is not None:
+                if (
+                    found.unchanged(source)
+                    and len(points) == len(found.cells)
+                    and all(
+                        type(p) is tuple
+                        and len(p) == 2
+                        and all(type(v) in (int, float) for v in p)
+                        for p in points
+                    )
+                ):
+                    found.producer.capture.projected_paths.append(
+                        ProjectedPath(site, found.cells, tuple(points))
+                    )
+        return points
+
+    def input_cell(self, site: str, expression: str, result):
+        """Pass through a cell expression. Only a copied grid-input probe reads it."""
+        if (
+            self.sessions
+            and (observe := self.sessions[-1].on_input_cell)
+            and is_cell(result)
+        ):
+            # pylint: disable-next=protected-access
+            observe(site, expression, result, sys._getframe(1))
+        return result
+
+    def model_point(self, site: str, parameter: str, result):
+        """Observe a conversion used by the active search's own cell predicate."""
+        if not self.sessions:
+            return result
+        session = self.sessions[-1]
+        if not session.capture or session.edit or not session.active:
+            return result
+        frame = sys._getframe(1)
+        # Match the live callable, including its receiver and closure. Two
+        # occupancy predicates produced by one factory share a code object.
+        for run in reversed(session.active):
+            matched = False
+            for name, function in run.capture.callables.items():
+                code = function.__code__
+                if (
+                    code is not frame.f_code
+                    or function.__globals__ is not frame.f_globals
+                ):
+                    continue
+                receiver = getattr(function, "__self__", None)
+                index = int(receiver is not None)
+                if index >= code.co_argcount or code.co_varnames[index] != parameter:
+                    continue
+                local = frame.f_locals
+                if (
+                    receiver is not None
+                    and local.get(code.co_varnames[0]) is not receiver
+                ):
+                    continue
+                try:
+                    if any(
+                        local.get(key, _MISSING) is not value.cell_contents
+                        for key, value in zip(
+                            code.co_freevars, function.__closure__ or ()
+                        )
+                    ):
+                        continue
+                except ValueError:  # an empty closure cell
+                    continue
+                cell = local[parameter]
+                if not is_cell(cell):
+                    continue
+                matched = True
+                key = (name, site)
+                pairs = run.capture.model_points.setdefault(key, {})
+                if pairs is not None:
+                    point = point_value(result)
+                    if (
+                        point is None
+                        or len(point) != 2
+                        or pairs.setdefault(cell, point) != point
+                    ):
+                        run.capture.model_points[key] = None
+            if matched:
+                break
+        return result
 
     def proposal_for(self, site: str) -> Callable | None:
         """A candidate supplies proposals only inside its designated loop invocation."""
@@ -1368,7 +1611,9 @@ class Recorder:
             bound[-1] = point_value(bound[-1])
         bound.append(value)
 
-    def enter(self, site: str) -> RunRecord | None:
+    def enter(
+        self, site: str, scan_tables: tuple = (), guard: tuple = (), values=None
+    ) -> RunRecord | None:
         """A loop statement is about to run: one new run of this part."""
         if not self.sessions:
             return None
@@ -1376,8 +1621,32 @@ class Recorder:
         if session.watching:
             self._moved(session)
         run = session.start(site)
+        if guard and session.capture:
+            run.selection_guard = SelectionGuard(*guard)
+            run.selection_limit = run.selection_guard.input_value(values)
+        if (
+            scan_tables
+            and session.capture
+            and (session.only is None or session.only == (site, run.ordinal))
+        ):
+            run.scan_tables = scan_tables
+            run.scan_visits = set()
         session.active.append(run)
         return run
+
+    def budget(self, run: RunRecord | None, value):
+        """Observe the original guard operand once and apply a paired budget edit."""
+        if run is not None and run.selection_guard is not None:
+            if type(value) is not int or value != run.selection_limit:
+                run.stable_limit = False
+            if run.edited_limit is not None:
+                return run.edited_limit
+        return value
+
+    def scan(self, run: RunRecord | None) -> None:
+        """Observe entry to the scan even when its iterable is empty."""
+        if run is not None and run.scan_visits is not None:
+            run.scan_visits.add(run.visits)
 
     def visit(self, run: RunRecord | None, values: dict) -> None:
         """Before every loop test, including the final false test."""
@@ -1386,6 +1655,8 @@ class Recorder:
         session = self.sessions[-1]
         index = run.visits
         run.visits += 1
+        if index == 0 and session.on_first_visit is not None:
+            session.on_first_visit(run, values)
         edit = session.edit
         if session.watching:
             self._moved(session)
@@ -1399,7 +1670,17 @@ class Recorder:
             and edit.ordinal == run.ordinal
             and edit.visit == index
         ):
-            apply_edit(values, edit)
+            if edit.operation == "set_selection_budget":
+                if (
+                    run.selection_guard is None
+                    or str(run.selection_guard.limit) != edit.selector
+                    or type(edit.value) is not int
+                    or edit.value < 0
+                ):
+                    raise ValueError("Invalid selection-budget intervention")
+                run.edited_limit = edit.value
+            else:
+                apply_edit(values, edit)
             session.edits += 1
             if session.capture:
                 session.record(run, "edited", values)
@@ -1511,7 +1792,9 @@ def apply_edit(values: dict, edit: SearchEdit) -> None:
         return
     if type(target) not in (list, deque):
         raise ValueError("Frontier edits require a live list or deque")
-    if edit.operation == "clear":
+    if edit.operation == "set_queued_cost":
+        set_queued_cost(target, edit)
+    elif edit.operation == "clear":
         target.clear()
     elif edit.operation == "drop":
         del target[drop_index(target, edit.entry)]
@@ -1528,11 +1811,27 @@ def apply_edit(values: dict, edit: SearchEdit) -> None:
         raise ValueError("Unknown search edit")
 
 
+def set_queued_cost(frontier, edit: SearchEdit) -> None:
+    """Edit only the fitted cost fields of the single initial heap entry."""
+    if len(frontier) != 1 or not edit.entry:
+        raise ValueError("A queued-cost edit requires the single root entry")
+    (old,) = frontier
+    if (
+        type(old) is not tuple
+        or len(old) != len(edit.entry) + 2
+        or old[-1] != edit.cell
+    ):
+        raise ValueError("The root entry does not match the declared layout")
+    frontier[0] = (old[0], *edit.entry, old[-1])
+
+
 def entry_view(entry) -> Any:
     """A frontier entry as (priority, cell), or the cell itself.
 
     Extra numbers between the priority and the cell (tie-breakers) are dropped.
     """
+    if type(entry) in (tuple, list) and entry and is_cell(entry[0]):
+        return tuple(entry)
     if type(entry) is tuple and len(entry) >= 2 and type(entry[-1]) is tuple:
         return (entry[0], entry[-1])
     return entry
@@ -1548,6 +1847,8 @@ def drop_index(frontier, view) -> int:
 
 def entry_cell(entry) -> Any:
     """The cell a frontier entry holds."""
+    if type(entry) in (tuple, list) and entry and is_cell(entry[0]):
+        return entry[-1]
     view = entry_view(entry)
     return view if view is entry else view[1]
 
@@ -1570,6 +1871,14 @@ class _ReturnCheckpoints(ast.NodeTransformer):
         """`return value` ends the loop's run here, as the method's algorithm does."""
         leave = ast.parse(f"{RECORDER}.leave({self.token}, locals(), 'return')").body[0]
         ast.copy_location(leave, node)
+        if node.value is not None:
+            node.value = ast.Call(
+                ast.Attribute(
+                    ast.Name(RECORDER, ast.Load()), "loop_result", ast.Load()
+                ),
+                [ast.Name(self.token, ast.Load()), node.value],
+                [],
+            )
         return [leave, node]
 
     def _skip(self, node):
@@ -1927,6 +2236,172 @@ def fresh_names(loop: ast.For | ast.While) -> list[str]:
     return sorted(fresh | iteration_local(loop))
 
 
+def _indexed_writes(statements: Iterable[ast.stmt]) -> Iterator[tuple[tuple, str]]:
+    """Literal table selectors and index expressions written in this scope."""
+    for stmt in _own_statements(statements):
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for target in targets:
+                for node in ast.walk(target):
+                    if isinstance(node, ast.Subscript) and isinstance(
+                        node.ctx, ast.Store
+                    ):
+                        try:
+                            yield parse(ast.unparse(node.value)), ast.dump(node.slice)
+                        except ValueError:
+                            continue
+
+
+def _successor_scan(loop: ast.While) -> tuple:
+    """Locate a direct scan that alone writes the mapped tables at the same key."""
+    scans = [stmt for stmt in loop.body if isinstance(stmt, ast.For)]
+    if len(scans) != 1:
+        return None, ()
+    (scan,) = scans
+    elsewhere = {
+        table for table, _ in _indexed_writes(s for s in loop.body if s is not scan)
+    }
+    by_key: dict = {}
+    for table, key in _indexed_writes(scan.body):
+        if table not in elsewhere:
+            by_key.setdefault(key, set()).add(table)
+    groups = tuple(
+        tuple(sorted(group, key=repr)) for group in by_key.values() if len(group) >= 2
+    )
+    return scan, groups
+
+
+def _path_scan(statements: list) -> Iterator[tuple[list, ast.For]]:
+    """Successor loops can sit inside the path-depth guard."""
+    for stmt in statements:
+        if isinstance(stmt, ast.For):
+            yield statements, stmt
+        elif isinstance(stmt, ast.If):
+            yield from _path_scan(stmt.body)
+            yield from _path_scan(stmt.orelse)
+
+
+def _selection_guard(loop: ast.While, token: str) -> tuple:
+    """Wrap one conjunct counter < limit without evaluating the operand twice."""
+    operands = (
+        loop.test.values
+        if isinstance(loop.test, ast.BoolOp) and isinstance(loop.test.op, ast.And)
+        else [loop.test]
+    )
+    found = []
+    for expr in operands:
+        if not isinstance(expr, ast.Compare) or len(expr.ops) != 1:
+            continue
+        if isinstance(expr.ops[0], ast.Lt):
+            counter, bound = expr.left, expr.comparators[0]
+        elif isinstance(expr.ops[0], ast.Gt):
+            bound, counter = expr.left, expr.comparators[0]
+        else:
+            continue
+        if not isinstance(counter, ast.Name):
+            continue
+        if isinstance(bound, ast.Constant):
+            if type(bound.value) is not int:
+                continue
+            limit: str | int = bound.value
+        else:
+            limit = ast.unparse(bound)
+        try:
+            guard = SelectionGuard(counter.id, limit)
+        except (ValueError, SyntaxError):
+            continue
+        found.append((expr, bound, guard))
+    if len(found) != 1:
+        return ()
+    expr, bound, guard = found[0]
+    read = ast.Call(
+        ast.Attribute(ast.Name(RECORDER, ast.Load()), "budget", ast.Load()),
+        [ast.Name(token, ast.Load()), bound],
+        [],
+    )
+    if expr.left is bound:
+        expr.left = read
+    else:
+        expr.comparators[0] = read
+    return guard.counter, guard.limit
+
+
+def _guard_margins(loop: ast.While) -> tuple:
+    """Propose literal additive margins from early-continue comparisons."""
+    margins = set()
+    for stmt in loop.body:
+        if not (
+            isinstance(stmt, ast.If)
+            and len(stmt.body) == 1
+            and isinstance(stmt.body[0], ast.Continue)
+            and isinstance(stmt.test, ast.Compare)
+        ):
+            continue
+        for operand in (stmt.test.left, *stmt.test.comparators):
+            if isinstance(operand, ast.BinOp) and isinstance(operand.op, ast.Add):
+                for term in (operand.left, operand.right):
+                    if (
+                        isinstance(term, ast.Constant)
+                        and isinstance(term.value, (float, int))
+                        and not isinstance(term.value, bool)
+                        and 0 < term.value <= sys.float_info.max
+                    ):
+                        margins.add(float(term.value))
+    return tuple(sorted(margins))
+
+
+def _model_point_calls(function: ast.FunctionDef) -> dict[ast.Call, str]:
+    """Unary calls on an input whose result flows into the predicate's answer."""
+    nodes = list(_scope_walk(function))
+    writes = Counter(
+        n.id
+        for n in nodes
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del))
+    )
+    parameters = {
+        a.arg for a in (*function.args.posonlyargs, *function.args.args)
+    } - writes.keys()
+    if not parameters:
+        return {}
+    definitions = {
+        name: value
+        for stmt in nodes
+        for target, value in _bindings(stmt)
+        for name in _rebound(target)
+        if writes[name] == 1
+    }
+    aliases = {
+        name: expr.id
+        for name, expr in definitions.items()
+        if isinstance(expr, ast.Name)
+    }
+    expressions = [
+        n.value for n in nodes if isinstance(n, ast.Return) and n.value is not None
+    ]
+    expressions.extend(
+        n.test
+        for n in nodes
+        if isinstance(n, (ast.If, ast.While))
+        and any(isinstance(child, ast.Return) for child in _scope_walk(n))
+    )
+    calls = {}
+    while expressions:
+        for node in _scope_walk(expressions.pop()):
+            if isinstance(node, ast.Name) and node.id in definitions:
+                expressions.append(definitions.pop(node.id))
+            if isinstance(node, ast.Call) and len(node.args) + len(node.keywords) == 1:
+                arg = node.args[0] if node.args else node.keywords[0].value
+                if isinstance(arg, ast.Name):
+                    name = arg.id
+                    seen = set()
+                    while name in aliases and name not in seen:
+                        seen.add(name)
+                        name = aliases[name]
+                    if name in parameters:
+                        calls[node] = name
+    return calls
+
+
 class _Transformer(ast.NodeTransformer):
     """Wrap loops and methods. A candidate replay can patch one loop before wrapping.
 
@@ -1952,6 +2427,7 @@ class _Transformer(ast.NodeTransformer):
         self.prefix = f"{file}:" if file else ""
         self.sites: dict[str, dict] = {}
         self.functions: list[str] = []
+        self.model_calls: dict[ast.Call, str] = {}
         # Enclosing loop sites (None for an unwatched loop) of the current function.
         self.loops: list[str | None] = []
 
@@ -1977,7 +2453,12 @@ class _Transformer(ast.NodeTransformer):
                 **self._file(),
             }
         outer, self.loops = self.loops, []
+        outer_calls = self.model_calls
+        self.model_calls = (
+            _model_point_calls(node) if isinstance(node, ast.FunctionDef) else {}
+        )
         self.generic_visit(node)
+        self.model_calls = outer_calls
         self.loops = outer
         self.functions.pop()
         if site is not None:
@@ -1997,6 +2478,55 @@ class _Transformer(ast.NodeTransformer):
     def _file(self) -> dict:
         """A helper module's sites say which file they are in."""
         return {"file": self.file} if self.file else {}
+
+    def visit_Tuple(self, node: ast.Tuple):  # pylint: disable=invalid-name
+        """Expose two scalar conversions without evaluating their operands again."""
+        if not (
+            isinstance(node.ctx, ast.Load)
+            and len(node.elts) == 2
+            and all(
+                isinstance(e, ast.Call) and len(e.args) == 1 and not e.keywords
+                for e in node.elts
+            )
+            and any(isinstance(n, ast.Subscript) for n in ast.walk(node))
+        ):
+            return self.generic_visit(node)
+        expression = ast.unparse(node)
+        self.generic_visit(node)
+        site = f"{self.prefix}{node.lineno}:{node.col_offset}:Tuple"
+        return ast.copy_location(
+            ast.Call(
+                ast.Attribute(ast.Name(RECORDER, ast.Load()), "input_cell", ast.Load()),
+                [ast.Constant(site), ast.Constant(expression), node],
+                [],
+            ),
+            node,
+        )
+
+    def visit_ListComp(self, node: ast.ListComp):  # pylint: disable=invalid-name
+        """Keep the original comprehension and observe ordered, unfiltered maps."""
+        self.generic_visit(node)
+        if len(node.generators) != 1:
+            return node
+        gen = node.generators[0]
+        if (
+            gen.ifs
+            or gen.is_async
+            or not isinstance(gen.iter, ast.Name)
+            or _loads(node.elt).isdisjoint(_names(gen.target))
+        ):
+            return node
+        site = f"{self.prefix}{node.lineno}:{node.col_offset}:ListComp"
+        return ast.copy_location(
+            ast.Call(
+                ast.Attribute(
+                    ast.Name(RECORDER, ast.Load()), "projected_path", ast.Load()
+                ),
+                [ast.Constant(site), copy.deepcopy(gen.iter), node],
+                [],
+            ),
+            node,
+        )
 
     def _site(self, node, kind: str, **extra) -> str:
         site = f"{self.prefix}{node.lineno}:{node.col_offset}:{kind}"
@@ -2020,6 +2550,22 @@ class _Transformer(ast.NodeTransformer):
         self.generic_visit(node)
         full = library_search(node.func, self.aliases)
         if full is None:
+            if node in self.model_calls:
+                site = f"{self.prefix}{node.lineno}:{node.col_offset}:Call"
+                return ast.copy_location(
+                    ast.Call(
+                        ast.Attribute(
+                            ast.Name(RECORDER, ast.Load()), "model_point", ast.Load()
+                        ),
+                        [
+                            ast.Constant(site),
+                            ast.Constant(self.model_calls[node]),
+                            node,
+                        ],
+                        [],
+                    ),
+                    node,
+                )
             return node
         site = f"{self.prefix}{node.lineno}:{node.col_offset}:Library"
         parents = [s for s in self.loops if s]
@@ -2071,15 +2617,44 @@ class _Transformer(ast.NodeTransformer):
     def visit_While(self, node: ast.While):  # pylint: disable=invalid-name
         """Before each test, after exit, and a fresh run on every loop entry."""
         site = self._site(node, "While")
+        margins = _guard_margins(node)
+        if margins:
+            self.sites[site]["guard_margins"] = margins
         if self.loop_patch:
             self.loop_patch(site, node)
+        scan, tables = _successor_scan(node)
+        container = node.body
+        if not tables:
+            scans = list(_path_scan(node.body))
+            if len(scans) == 1:
+                container, scan = scans[0]
+                destinations = set()
+                for stmt in _own_statements(scan.body):
+                    if not isinstance(stmt, ast.Expr) or not isinstance(
+                        stmt.value, ast.Call
+                    ):
+                        continue
+                    method = stmt.value.func
+                    if isinstance(method, ast.Attribute) and method.attr == "append":
+                        try:
+                            destinations.add((parse(ast.unparse(method.value)),))
+                        except ValueError:
+                            continue
+                tables = tuple(sorted(destinations, key=repr))
+        token = f"__run_{node.lineno}_{node.col_offset}__"
+        if tables:
+            mark = ast.parse(f"{RECORDER}.scan({token})").body[0]
+            container.insert(container.index(scan), ast.copy_location(mark, scan))
         self.loops.append(site)
         self.generic_visit(node)
         self.loops.pop()
         if node.orelse:
             raise UnsupportedProgram("Loop else is outside the policy runner")
-        token = f"__run_{node.lineno}_{node.col_offset}__"
-        start = ast.parse(f"{token} = {RECORDER}.enter({site!r})").body[0]
+        guard = _selection_guard(node, token)
+        args = f", {guard!r}, locals()" if guard else ""
+        start = ast.parse(
+            f"{token} = {RECORDER}.enter({site!r}, {tables!r}{args})"
+        ).body[0]
         visit = ast.parse(f"{RECORDER}.visit({token}, locals())").body[0]
         stop = ast.If(ast.UnaryOp(ast.Not(), node.test), [ast.Break()], [])
         leave = ast.parse(f"{RECORDER}.leave({token}, locals())").body[0]
@@ -2101,7 +2676,7 @@ class _Transformer(ast.NodeTransformer):
 _BLOCKS = (ast.If, ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.Try)
 
 
-def _own_statements(body: list) -> Iterator[ast.stmt]:
+def _own_statements(body: Iterable[ast.stmt]) -> Iterator[ast.stmt]:
     """A loop body's statements, nested blocks included (see `_BLOCKS`)."""
     for statement in body:
         yield statement
@@ -2375,6 +2950,9 @@ class PolicyProgram:
         if session.clock is not None:
             self.clock.now = session.clock
         try:
+            if session.clock is not None and len(args) > 1:
+                # A reset probe can mutate its info dictionary.
+                args = (args[0], *copy.deepcopy(args[1:]))
             streams = (
                 _isolated_randomness(state=self.probe_random_state)
                 if session.clock is not None and self.probe_random_state is not None
@@ -2519,7 +3097,7 @@ def _run_episode(
         if before_call is not None:
             before_call(args[0])
         before = (
-            (copy.deepcopy(policy), domain.copy_state(args[0]))
+            (copy.deepcopy(policy), domain.copy_state(args[0]), copy.deepcopy(args[1:]))
             if after_call is not None
             else None
         )
@@ -2540,6 +3118,16 @@ def _run_episode(
             None if result is None else action_tuple(result),
             started,
         )
+        # Matching waypoint values can corroborate coordinates even for an
+        # independently built path. Plan attribution separately checks object identity.
+        for run in session.runs:
+            if run.capture.projected_paths:
+                run.capture.projected_paths = [
+                    dataclasses.replace(path, attribute=name)
+                    for path in run.capture.projected_paths
+                    for name, route in record.plans_after.items()
+                    if path.stored_in(route, require_identity=False)
+                ]
         calls.append(record)
         if after_call is not None:
             assert before is not None
@@ -2547,7 +3135,7 @@ def _run_episode(
             program.probe_random_state = call_streams
             try:
                 with _isolated_randomness():
-                    after_call(record, before[0], before[1], args[1:], policy)
+                    after_call(record, *before, policy)
             finally:
                 program.probe_random_state = previous_streams
         return result
@@ -2566,24 +3154,12 @@ def _run_episode(
     return EpisodeTrace(case, calls, solved, steps)
 
 
-def observe_episode(program: PolicyProgram, domain, case: tuple) -> EpisodeTrace:
+def observe_episode(
+    program: PolicyProgram, domain, case: tuple, *, after_call=None
+) -> EpisodeTrace:
     """Instrumented episode, checked against the genuinely uninstrumented policy."""
     reference = run_episode(program, domain, case, instrumented=False)
-    observed = run_episode(program, domain, case)
+    observed = run_episode(program, domain, case, after_call=after_call)
     if [c.action for c in reference.calls] != [c.action for c in observed.calls]:
         raise AssertionError("Observation changed the policy's actions")
     return observed
-
-
-def reexecute(
-    program: PolicyProgram,
-    policy,
-    method: str,
-    state,
-    extra: tuple,
-    session: Session,
-) -> tuple[Any, Any]:
-    """Run one call again on deep copies; returns (output, policy afterwards)."""
-    clone = copy.deepcopy(policy)
-    output = program.call(clone, method, (state, *extra), session)
-    return output, clone

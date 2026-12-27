@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from .policy_causality import replace_waypoints
-from .policy_grounding import ActionModel
+from .policy_grounding import ActionModel, GoalNodes
 from .policy_rrt import (
     DIMENSIONS,
     REACH,
@@ -480,10 +480,21 @@ def rrt_model(
             )
         return configuration(coordinates, engine.spec.wrap)
 
+    goal = None
+    if engine.spec.trees == 2:
+        other = 1 - start_tree
+        goal = (
+            GoalNodes(
+                configuration(engine.points[other][i], engine.spec.wrap)
+                for i in range(engine.initial[other])
+                if engine.links[other][i] == -1
+            )
+            or None
+        )
     return ActionModel(
         root,
         project,
-        None,
+        goal,
         ("steer",),
         lambda action, a, b: action == "steer" and a in sources.get(b, ()),
         predecessors=lambda _action, b: sources.get(b, ()),

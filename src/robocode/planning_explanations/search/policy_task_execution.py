@@ -5,29 +5,28 @@
 import math
 from abc import abstractmethod
 from collections.abc import Iterator
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from dataclasses import dataclass, replace
+from typing import Any, Protocol
 
 import numpy as np
 
 from .grid_engine import GridSearch
 from .policy_causality import (
+    NO_TAIL,
+    TAIL_AFTER,
     TAIL_REPLACES,
     Binding,
     PlanRule,
-    bind_plan,
-    propose_rules,
+    plan_bindings,
     read_plan,
     replace_waypoints,
 )
-from .policy_grounding import EVALUATION_ERRORS, Trajectory
+from .policy_grid_coordinates import CENTER_TOLERANCE, AffineGrid
+from .policy_grounding import EVALUATION_ERRORS, AmbiguousProjection, Trajectory
 from .policy_rrt_grounding import RRT_RULES, RrtOutput, rrt_output, run_rrt_call
 from .policy_runner import action_tuple, intercept_plan_write, plan_points, run_episode
 from .policy_verify import GridExplanation, GridMapping, bind, point_functions
 from .selectors import select
-
-if TYPE_CHECKING:
-    from .policy_grounding_adapters import AffineGrid
 
 
 @dataclass(frozen=True)
@@ -36,6 +35,76 @@ class ControllerOutput:
 
     attribute: str | None
     value: tuple
+
+
+@dataclass(frozen=True)
+class ReturnedPathOutput:
+    """One witnessed search return, its frozen conversion, and the receiving cache."""
+
+    rule: PlanRule
+    cells: tuple
+    chart: AffineGrid
+    tolerance = CENTER_TOLERANCE
+
+    @property
+    def attribute(self) -> str:
+        """Controller cache receiving the return."""
+        return self.rule.attribute
+
+    def point(self, cell) -> tuple:
+        """Use the same cell-to-waypoint conversion for replay and attribution."""
+        return self.chart.point(*cell)
+
+    @classmethod
+    def match(
+        cls, part, call, run, policy, cells, chart, readout, development
+    ) -> "ReturnedPathOutput | None":
+        """Bind exactly one storage location to the actual converted return objects."""
+        if not cells:
+            return None
+        # Older banks bound the storage location for Check 2 alone.
+        legacy = part.get("grounding", {}).get("returned_path_outputs", ())
+        frozen = {PlanRule(**r) for r in part.get("plan_rules", ())}
+        matches = []
+        for attribute, points in call.plans_after.items():
+            if not points:
+                continue
+            tail = TAIL_AFTER if len(points) == len(cells) + 1 else NO_TAIL
+            rule = PlanRule(attribute, readout, tail)
+            if not development and rule not in frozen and attribute not in legacy:
+                continue
+            output = cls(rule, cells, chart)
+            if output.stored_route(run, getattr(policy, attribute, None)) == points:
+                matches.append(output)
+        return matches[0] if len(matches) == 1 else None
+
+    def stored_route(self, run, value) -> tuple | None:
+        """Verify object provenance, the frozen geometry, and any final target."""
+        for path in run.capture.projected_paths:
+            if path.cells != self.cells or not path.stored_in(value):
+                continue
+            if len(value) != len(self.cells) + self.rule.tail:
+                continue
+            if self.chart.disagreement(path.pairs()):
+                continue
+            points = plan_points(value, (2,))
+            if points:
+                try:
+                    endpoint = self.chart.project(points[-1])
+                except AmbiguousProjection:
+                    continue
+                if endpoint == self.cells[-1]:
+                    return points
+        return None
+
+    def delivered_after_edit(self, engine, executed) -> bool:
+        """Check the same return-to-cache link on the counterfactual search."""
+        cells = engine.path()
+        if not cells:
+            return False
+        edited = replace(self, cells=cells)
+        value = getattr(executed["policy"], self.attribute, None)
+        return edited.stored_route(executed["target"], value) is not None
 
 
 class SelectableResult(Protocol):
@@ -62,7 +131,7 @@ def _grid_endpoint(
     root: tuple,
     parents: dict,
     route: tuple | None,
-    chart: "AffineGrid",
+    chart: AffineGrid,
     *,
     allow_suffix: bool = False,
 ) -> tuple | None:
@@ -105,7 +174,7 @@ class ReachabilityResult:
     root: tuple
     parents: tuple
     costs: tuple
-    chart: "AffineGrid"
+    chart: AffineGrid
 
     def install(self, values: dict) -> bool:
         """Replace both mapped tables while retaining aliases and numeric types."""
@@ -145,7 +214,7 @@ class ReachabilityResult:
 def independent_grid(explanation, run) -> GridSearch:
     """Run the frozen rule from the entry checkpoint without reading later frames."""
     _, inputs = next(run.capture.frames())
-    grid = bind(explanation, inputs, run.capture.callables)
+    grid = bind(explanation, inputs, run.capture.callables, run)
     # A bounded trace cannot justify unbounded exploration under a different heap tie.
     for _ in range(run.visits + 1):
         if grid.phase == "done":
@@ -200,11 +269,11 @@ def _post_search_output(
 def _output_rules(cached, tree, functions, names, inputs) -> Iterator[dict]:
     """Learn full-path readouts, including the source of a controller's final target."""
     for name, points in cached.items():
-        for data in propose_rules(name, points, tree, functions, names):
-            rule = PlanRule(**data)
-            if rule.kept != "all":
+        for rule, binding in plan_bindings(
+            name, points, tree, functions, names
+        ).items():
+            if rule.kept != "all" or not isinstance(binding, Binding):
                 continue
-            binding = bind_plan(rule, points, tree, functions[rule.function])
             if binding.endpoint != tree.goal:
                 continue
             tails = [None]
@@ -228,8 +297,18 @@ def _output_rules(cached, tree, functions, names, inputs) -> Iterator[dict]:
 
 
 def controller_output(
-    domain, part, call, run, before_state, after, pair, development, chart
-) -> ControllerOutput | PostSearchOutput | RrtOutput | None:
+    domain,
+    part,
+    call,
+    run,
+    before_state,
+    after,
+    pair,
+    development,
+    chart,
+    *,
+    returned_paths=None,
+) -> ControllerOutput | ReturnedPathOutput | PostSearchOutput | RrtOutput | None:
     """Find an executable output of this candidate at this particular planning call."""
     grounding = part["grounding"]
     rule = grounding["rule"]
@@ -250,6 +329,27 @@ def controller_output(
         )
     if not observed.reached_goal:
         return None
+    if "returned_path_readout" in rule:
+        if returned_paths is not None and explanation.identifier not in returned_paths:
+            return None
+        cells = independent_grid(explanation, run).path()
+        if returned_paths is None:
+            output = ReturnedPathOutput.match(
+                part,
+                call,
+                run,
+                after,
+                cells,
+                chart,
+                rule["returned_path_readout"],
+                development,
+            )
+            if development and output is not None:
+                output.rule.freeze(part)
+            return output
+        output = returned_paths[explanation.identifier]
+        # The physical rollout receives the independently regenerated cells.
+        return replace(output, cells=cells) if cells == output.cells else None
     functions = point_functions(run.capture.callables, after)
     _, inputs = next(run.capture.frames())
     if development:
@@ -290,7 +390,9 @@ def controller_output(
 
 def _same_input(actual, expected) -> bool:
     if hasattr(actual, "type_features") and hasattr(actual, "data"):
-        if actual.type_features != expected.type_features:
+        if not hasattr(expected, "data") or actual.type_features != getattr(
+            expected, "type_features", None
+        ):
             return False
         actual, expected = actual.data, expected.data
     try:
@@ -298,6 +400,45 @@ def _same_input(actual, expected) -> bool:
     except AssertionError:
         return False
     return True
+
+
+def _run_returned_path(
+    program, policy, method, args, session, location, output, observed
+) -> tuple[Any, dict]:
+    """Replace one concrete grid return and verify a single write by its real caller."""
+    installed = []
+    routes = []
+
+    def substitute(run, value):
+        if (run.site, run.ordinal) != location:
+            return value
+        if type(value) not in (list, tuple) or tuple(value) != output.cells:
+            raise ValueError("The search return did not reproduce the candidate path")
+        installed.append(run)
+        return type(value)((i, j) for i, j in output.cells)
+
+    def receive(value):
+        if installed:
+            route = output.stored_route(installed[-1], value)
+            if route is not None:
+                routes.append(route)
+        return value
+
+    session.on_loop_result = substitute
+    try:
+        with intercept_plan_write(policy, output.attribute, receive):
+            action = program.call(policy, method, args, session)
+    finally:
+        session.on_loop_result = None
+    if len(installed) != 1 or routes != [observed]:
+        raise ValueError(
+            "The caller did not deliver the regenerated path to the controller once"
+        )
+    return action, {
+        "controller_output": output.attribute,
+        "returned_path_readout": output.rule.function,
+        "replacement": routes[0],
+    }
 
 
 def _run_selector(
@@ -400,6 +541,21 @@ def paired_rollout(
         if isinstance(output, RrtOutput):
             action, regenerated, evidence = run_rrt_call(
                 program, policy, method, args, session, location, output
+            )
+            delivery.update(evidence)
+            substitutions += 1
+            return action
+
+        if isinstance(output, ReturnedPathOutput):
+            action, evidence = _run_returned_path(
+                program,
+                policy,
+                method,
+                args,
+                session,
+                (site, ordinal),
+                output,
+                observed,
             )
             delivery.update(evidence)
             substitutions += 1

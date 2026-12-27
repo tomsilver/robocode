@@ -26,6 +26,7 @@ alternative closed-loop task-success trials.
 """
 
 import copy
+import math
 from dataclasses import asdict, dataclass
 
 import numpy as np
@@ -91,6 +92,13 @@ class PlanRule:
         if self.kept == "some" and self.tail == TAIL_REPLACES:
             raise ValueError("A partial plan's final point lies inside the endpoint")
 
+    def freeze(self, part) -> None:
+        """Store this development rule once for all consumers of the cache."""
+        rules = part.setdefault("plan_rules", [])
+        data = asdict(self)
+        if data not in rules:
+            rules.append(data)
+
 
 @dataclass(frozen=True)
 class Binding:
@@ -102,6 +110,18 @@ class Binding:
     replaced: bool = False
     # Cells a partial ("some") plan keeps, in order; empty for complete chains.
     cells: tuple = ()
+
+
+def _route_to(engine, endpoint) -> list:
+    """Use the returned walk when different occurrences have different parents."""
+    walk = getattr(engine, "goal_walk", None)
+    if walk is not None:
+        if endpoint == walk[-1]:
+            return list(walk)
+        if walk.count(endpoint) == 1:
+            return list(walk[: walk.index(endpoint) + 1])
+        return []
+    return _path(engine.parents, engine.root, endpoint)
 
 
 def _path(parents, root, endpoint) -> list:
@@ -123,7 +143,7 @@ def _path(parents, root, endpoint) -> list:
 
 def read_plan(engine, point, binding: Binding) -> tuple:
     """The stored waypoints a bound readout predicts from a final parent map."""
-    cells = _path(engine.parents, engine.root, binding.endpoint)
+    cells = _route_to(engine, binding.endpoint)
     if binding.replaced:
         cells = cells[:-1]
     cells = cells[binding.skip :]
@@ -143,7 +163,8 @@ def _cell_holding(inverse: dict, target) -> tuple:
 
 def _inverse(engine, point) -> dict:
     inverse = {}
-    for cell in engine.parents:
+    walk = getattr(engine, "goal_walk", None)
+    for cell in (dict.fromkeys(walk) if walk else engine.parents):
         value = tuple(float(v) for v in point(cell))
         if value in inverse:
             raise ValueError("Non-injective point readout")
@@ -162,7 +183,7 @@ def _bind_some(rule: PlanRule, points: tuple, engine, point) -> Binding:
     except KeyError as exc:
         raise ValueError("A waypoint is not the point of a tree cell") from exc
     endpoint = engine.goal
-    path = _path(engine.parents, engine.root, endpoint)
+    path = _route_to(engine, endpoint)
     position = {cell: i for i, cell in enumerate(path)}
     places = [position.get(c) for c in cells]
     if None in places or places != sorted({p for p in places if p is not None}):
@@ -196,7 +217,8 @@ def bind_plan(rule: PlanRule, points, engine, point) -> Binding:
     if replaced:
         # The final point stands in for one more cell, which the policy dropped.
         last, endpoint = endpoint, _cell_holding(inverse, tail[0])
-        if engine.parents.get(endpoint) != last:
+        chain = _route_to(engine, endpoint)
+        if len(chain) < 2 or chain[-2] != last:
             raise ValueError("The final point's cell does not extend the chain")
     for skip in (0, 1):
         binding = Binding(skip, endpoint, tail, replaced)
@@ -214,33 +236,31 @@ def _templates(attribute, names, kept) -> list[PlanRule]:
     ]
 
 
-def propose_rules(attribute, points, engine, functions, names) -> list[dict]:
-    """Templates that read this plan; DEVELOPMENT ONLY.
-
-    Complete-chain templates come first; partial ones are proposed only when no
-    complete-chain template reads the plan.
-    """
-    for kept in KEPT:
-        rules = []
-        for rule in _templates(attribute, [n for n in names if n in functions], kept):
+def plan_bindings(
+    attribute, points, engine, functions, names, *, frozen=None
+) -> dict[PlanRule, Binding | str]:
+    """Bind a cache once, with complete rules preferred during discovery."""
+    groups = (
+        ([r for r in frozen if r.attribute == attribute],)
+        if frozen is not None
+        else (
+            _templates(attribute, [n for n in names if n in functions], kept)
+            for kept in KEPT
+        )
+    )
+    for group in groups:
+        bindings: dict[PlanRule, Binding | str] = {}
+        for rule in group:
             try:
-                bind_plan(rule, points, engine, functions[rule.function])
-            except ERRORS:
-                continue
-            rules.append(asdict(rule))
-        if rules:
-            return rules
-    return []
-
-
-def candidate_templates(plans: dict, names) -> list[dict]:
-    """Every template the development grammar could propose for these plans."""
-    return [
-        asdict(rule)
-        for attribute in sorted(plans)
-        for kept in KEPT
-        for rule in _templates(attribute, names, kept)
-    ]
+                bindings[rule] = bind_plan(
+                    rule, points, engine, functions[rule.function]
+                )
+            except ERRORS as exc:
+                if frozen is not None:
+                    bindings[rule] = str(exc)
+        if bindings:
+            return bindings
+    return {}
 
 
 def _detour(explanation, run, engine, cell, endpoint) -> SearchEdit | None:
@@ -250,9 +270,9 @@ def _detour(explanation, run, engine, cell, endpoint) -> SearchEdit | None:
     response to the edit is unknown when it is made.
     """
     _, values = next(run.capture.frames())
-    model = bind(explanation, values, run.capture.callables)
+    model = bind(explanation, values, run.capture.callables, run)
     visit, found = 0, False
-    while model.phase == "ready" and not found:
+    while model.phase == "ready" and not found and visit < run.visits:
         found = model.step().expanded == cell
         visit += not found
     if not found:
@@ -266,17 +286,24 @@ def _detour(explanation, run, engine, cell, endpoint) -> SearchEdit | None:
         cell=cell,
         heap=not explanation.spec.ordered,
     )
-    model = bind(explanation, values, run.capture.callables)
+    model = bind(explanation, values, run.capture.callables, run)
     for _ in range(visit):
         model.step()
     abstract_edit(model, edit)
+    steps = visit
     while model.phase == "ready":
+        if model.spec.layout == "paths" and steps >= 2 * run.visits:
+            # A walk can revisit a cycle forever after the original route is lost.
+            return None
         model.step()
-    kept = endpoint in model.parents and model.reached_goal == engine.reached_goal
+        steps += 1
+    kept = (
+        bool(_route_to(model, endpoint)) and model.reached_goal == engine.reached_goal
+    )
     return edit if kept else None
 
 
-def detour_edits(explanation, run, engine, plans, templates, functions) -> list:
+def detour_edits(explanation, run, engine, bindings) -> list:
     """Predeclared producer probes, chosen from the ordinary run alone.
 
     For every stored plan a template reads as a complete chain of this run's tree,
@@ -287,14 +314,13 @@ def detour_edits(explanation, run, engine, plans, templates, functions) -> list:
     replay horizon.
     """
     chains: list = []
-    for template in templates:
-        rule = PlanRule(**template)
-        points = plans.get(rule.attribute)
-        if not points or rule.function not in functions:
+    for binding in bindings:
+        if not isinstance(binding, Binding):
             continue
         try:
-            binding = bind_plan(rule, points, engine, functions[rule.function])
-            path = _path(engine.parents, engine.root, binding.endpoint)
+            path = _route_to(engine, binding.endpoint)
+            if not path:
+                continue
         except ERRORS:
             continue
         # A partial plan's kept cells are where a detour must show up in it.
@@ -346,7 +372,23 @@ def _judge_some(rule, binding, points, patched, point, observed) -> dict:
     }
 
 
-def judge_probe(rule, binding, points, engine, patched, point, observed) -> dict:
+def same_waypoints(left, right, tolerance) -> bool:
+    """Compare equally shaped physical routes at the point readout's precision."""
+    if not tolerance:
+        return left == right
+    return (
+        right is not None
+        and len(left) == len(right)
+        and all(
+            len(a) == len(b) and math.dist(a, b) <= tolerance
+            for a, b in zip(left, right)
+        )
+    )
+
+
+def judge_probe(
+    rule, binding, points, engine, patched, point, observed, *, tolerance=0.0
+) -> dict:
     """One edited stored plan against the bound readout's prediction.
 
     `status` is "replay" (changed exactly as predicted: test later actions),
@@ -360,13 +402,16 @@ def judge_probe(rule, binding, points, engine, patched, point, observed) -> dict
     if rule.kept == "some":
         return _judge_some(rule, binding, points, patched, point, observed)
     predicted = read_plan(patched, point, binding)
+    matches = same_waypoints(predicted, observed, tolerance)
+    if binding.tail and observed:
+        matches = matches and observed[-len(binding.tail) :] == binding.tail
     fields = {
         "predicted_plan": predicted,
-        "prediction_matches": predicted == observed,
-        "changed": predicted != points,
+        "prediction_matches": matches,
+        "changed": not same_waypoints(predicted, points, tolerance),
     }
-    if predicted == observed:
-        if predicted == points:
+    if matches:
+        if not fields["changed"]:
             return {**fields, "status": "unresolved", "reason": "plan_unchanged"}
         return {**fields, "status": "replay"}
     try:
@@ -491,19 +536,24 @@ class ChainReplay:
 
 
 def check_plan_chain(
-    rule, points, engine, functions, explanation, executions, ordinary
+    rule,
+    binding,
+    points,
+    engine,
+    point,
+    explanation,
+    executions,
+    ordinary,
+    *,
+    returned=None,
 ) -> tuple[dict, list]:
     """Predict each intervention's complete cache, then schedule future replays."""
-    rule = PlanRule(**rule)
     evidence: dict = {"rule": asdict(rule), "status": "unresolved", "probes": []}
     replays: list[ChainReplay] = []
-    try:
-        point = functions[rule.function]
-        binding = bind_plan(rule, points, engine, point)
-    except ERRORS as exc:
+    if not isinstance(binding, Binding):
         # This template does not read the ordinary plan: no claim, no evidence.
         evidence.update(
-            status="not_applicable", reason="ordinary_readout", error=str(exc)
+            status="not_applicable", reason="ordinary_readout", error=binding
         )
         return evidence, replays
     evidence.update(
@@ -529,8 +579,23 @@ def check_plan_chain(
         probe["observed_plan"] = observed
         try:
             outcome = judge_probe(
-                rule, binding, points, engine, patched, point, observed
+                rule,
+                binding,
+                points,
+                engine,
+                patched,
+                point,
+                observed,
+                tolerance=returned.tolerance if returned is not None else 0.0,
             )
+            if (
+                outcome["status"] == "replay"
+                and returned is not None
+                and not returned.delivered_after_edit(patched, executed)
+            ):
+                outcome.update(
+                    status="unresolved", reason="edited_return_not_delivered"
+                )
         except ERRORS as exc:
             probe.update(reason="readout_error", error=str(exc))
             continue

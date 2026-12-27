@@ -769,6 +769,7 @@ class UnreadableLoopTest(unittest.TestCase):
             label = payload["finding"]["label"]
             self.assertIn("unresolved", label)
             self.assertIn(label, (root / "report.md").read_text())
+            self.assertIn("| unknown |", (root / "report.md").read_text())
             self.assertIn(label, (root / "report.html").read_text())
 
 

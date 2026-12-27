@@ -325,6 +325,9 @@ class AstraStyleTest(unittest.TestCase):
         self.assertTrue(specs)
         self.assertEqual({s.g_source for s in specs}, {"entry"})
         self.assertEqual(
+            {(s.stale, s.stale_margin) for s in specs}, {("skip_worse_cost", 1e-6)}
+        )
+        self.assertEqual(
             {(s.model, s.corners, s.root_parent) for s in specs},
             {("grid_blocked", "no_cut", "absent")},
         )
@@ -434,26 +437,45 @@ class DecisionMetricsTest(unittest.TestCase):
     """Searching decisions, stuck searches and per-decision search size."""
 
     def test_the_start_square_is_subtracted_once_per_search(self):
-        """Searches in one call add up; a search stuck at its start counts 0."""
+        """Sum runs on two grids, one with skewed axes and reversed orientation."""
+
+        def part(axes):
+            return {
+                "grounding": {
+                    "rule": {"kind": "affine-grid", "origin": (0, 0), "axes": axes}
+                }
+            }
+
+        parts = {
+            "square": part(((0.1, 0), (0, 0.1))),
+            "skew": part(((0, 0.25), (0.5, 0.125))),
+        }
         runs = [
-            {"call": 0, "status": "supported", "features": {"N": 10}, "cell_size": 0.1},
-            {"call": 2, "status": "supported", "features": {"N": 4}, "cell_size": 0.1},
-            {"call": 2, "status": "supported", "features": {"N": 3}, "cell_size": 0.1},
+            {"call": 0, "status": "supported", "features": {"N": 10}, "site": "square"},
+            {"call": 2, "status": "supported", "features": {"N": 4}, "site": "square"},
+            {"call": 2, "status": "supported", "features": {"N": 3}, "site": "skew"},
             {"call": 3, "status": "supported", "features": {"N": 1}},
             {"call": 4, "status": "unresolved"},
         ]
-        found, stuck, stuck_calls = decisions(runs)
+        found, stuck, stuck_calls = decisions(runs, parts)
         self.assertEqual(
             [(d["call"], d["squares"], d["searches"]) for d in found],
             [(0, 9, 1), (2, 5, 2)],
         )
         self.assertEqual((stuck, stuck_calls), (1, 1))
-        self.assertAlmostEqual(found[1]["floor"], 5 * 0.01)
+        self.assertAlmostEqual(found[0]["floor"], 9 * 0.01)
+        self.assertAlmostEqual(found[1]["floor"], 3 * 0.01 + 2 * 0.125)
+        partial, _, _ = decisions(runs, {"square": parts["square"]})
+        self.assertEqual(partial[1]["squares"], 5)
+        self.assertIsNone(partial[1]["floor"])
 
-    def test_an_unknown_square_size_leaves_the_floor_unknown(self):
-        """Without a read-out size the floor is unknown, not zero."""
-        runs = [{"call": 0, "status": "supported", "features": {"N": 5}}]
+    def test_an_unknown_grid_leaves_the_floor_unknown(self):
+        """A helper distance in an archived run supplies no physical scale."""
+        runs = [
+            {"call": 0, "status": "supported", "features": {"N": 5}, "cell_size": 1.0}
+        ]
         (decision,), _, _ = decisions(runs)
+        self.assertEqual(decision["squares"], 4)
         self.assertIsNone(decision["floor"])
 
     def test_plan_once_has_one_searching_decision(self):
@@ -469,8 +491,7 @@ class DecisionMetricsTest(unittest.TestCase):
         self.assertEqual((row["calls"], row["searching_decisions"]), (calls, 1))
         self.assertAlmostEqual(row["planning_rate"], 1 / calls)
         self.assertEqual(row["squares_per_decision"]["median"], squares)
-        # The disc world's read-out spaces squares 0.1 m apart.
-        self.assertAlmostEqual(search["cell_size"], 0.1)
+        # This policy uses a 0.1 m by 0.1 m grid.
         self.assertAlmostEqual(row["floor_per_decision"]["mean"], squares * 0.01)
         self.assertAlmostEqual(row["prev_planning_score"], squares / calls)
         self.assertAlmostEqual(

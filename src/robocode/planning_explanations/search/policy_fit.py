@@ -57,11 +57,23 @@ def observe(role: dict, runs, frames: int = FIT_FRAMES) -> dict:
     entries: list = []
     for run in runs:
         previous = None
+        previous_walks: Counter = Counter()
         for index, (kind, values) in enumerate(run.capture.frames()):
             if index > frames or kind == "edited":
                 break
             try:
                 frontier = select(values, role["frontier"])
+                if role.get("layout") == "paths":
+                    walks = Counter(tuple(path) for path in frontier)
+                    for walk in (walks - previous_walks).elements():
+                        if len(walk) >= 2 and is_cell(walk[-1]) and is_cell(walk[-2]):
+                            parent, child = walk[-2:]
+                            offset = (child[0] - parent[0], child[1] - parent[1])
+                            steps.setdefault(offset, []).append(
+                                (len(walk) - 2, len(walk) - 1)
+                            )
+                    previous_walks = walks
+                    continue
                 parents = select(values, role["parents"])
                 costs = select(values, role["costs"])
                 goals = {path: select(values, path) for path in role["goals"]}

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from robocode.planning_explanations.search.grid_engine import GridSearch, GridSpec
 from robocode.planning_explanations.search.policy_causality import (
+    TAIL_AFTER,
     TAIL_REPLACES,
     Binding,
     PlanRule,
@@ -322,6 +323,26 @@ class JudgeProbeTest(unittest.TestCase):
         """A probe that leaves the plan unchanged cannot decide anything."""
         outcome = self.judge(self.engine, self.points)
         self.assertEqual(outcome["reason"], "plan_unchanged")
+
+    def test_fitted_points_allow_roundoff_but_keep_the_exact_goal(self):
+        """A frozen affine fit can round cell centres. The appended goal is exact."""
+        rule = PlanRule("path", "projected", TAIL_AFTER)
+        binding = Binding(0, self.binding.endpoint, ((2.1, 2.0),))
+        ordinary = read_plan(self.engine, _point, binding)
+        predicted = read_plan(self.rerouted, _point, binding)
+        centres = tuple((x + 1e-12, y) for x, y in predicted[:-1])
+        for tail, matches in ((binding.tail, True), (((2.1 + 1e-12, 2.0),), False)):
+            result = judge_probe(
+                rule,
+                binding,
+                ordinary,
+                self.engine,
+                self.rerouted,
+                _point,
+                centres + tail,
+                tolerance=1e-7,
+            )
+            self.assertEqual(result["status"] == "replay", matches)
 
     def test_lost_endpoint_is_unresolved_whatever_is_stored(self):
         """Losing the endpoint leaves the probe unresolved, whatever is stored."""
