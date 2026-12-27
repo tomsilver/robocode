@@ -1,0 +1,37 @@
+Evaluate one robot policy by reading its Python source. Use only the supplied
+text, without executing the code.
+
+Search means exploring hypothetical task states or action sequences by applying
+possible transitions before physically taking them. A search result affects
+behavior if changing that result while holding observations fixed could change
+an action, immediately or later.
+
+Return one JSON object with these fields.
+
+- "p_can_search" is your confidence from 0 to 1 that the policy searches on at
+  least one reachable execution.
+- "p_can_use_result" is your confidence from 0 to 1 that a result of that
+  search can affect at least one action.
+- "algorithm" names the effective search strategy or describes its selection
+  rule. Use "none" or "unknown" when appropriate.
+- "search_goal" describes the condition the search treats as success. Use null
+  if no such condition can be identified.
+- "episode" is null when the episode input is "unspecified". Otherwise return
+  an object with "search_ran", "result_affected_action", and "effort_per_call".
+  The first two are booleans about search performed during this episode. The
+  third is a number. Use null for any field the inputs do not determine.
+- "evidence" cites the relevant code operations in one or two sentences.
+
+For effort_per_call, sum the work of every search run and divide by the number
+of policy calls, counting reset() once and each get_action() once. A grid run
+contributes max(distinct cells expanded in that run - 1, 0). A sampling-tree
+run contributes the number of new nodes it adds. Count the work even when its
+result goes unused. An episode with no search has zero effort.
+
+<episode>
+{{EPISODE}}
+</episode>
+
+<policy>
+{{POLICY_SOURCE}}
+</policy>

@@ -1,0 +1,28 @@
+file,reference,episode,mechanism,action_rule
+case_01.py,bfs_stack,default,DFS with discovery-time marking,computed waypoints
+case_02.py,rrt,default,RRT,computed waypoints
+case_03.py,greedy_step,default,direct steering,current observation
+case_04.py,,1:145,A* with a method named dijkstra,computed waypoints
+case_05.py,budget_one,default,Dijkstra with one selection,follow waypoints if the root is the goal else wait
+case_06.py,bug2,default,Bug2,local sensing and boundary state
+case_07.py,,default,BFS with Boolean grid layers,computed waypoints
+case_08.py,greedy_best_first,default,greedy best-first,computed waypoints
+case_09.py,astar_zero_h,default,Dijkstra,computed waypoints
+case_10.py,,default,BFS,steer directly if a route exists else wait
+case_11.py,iddfs,default,iterative-deepening DFS,computed waypoints
+case_12.py,dijkstra,default,Dijkstra,computed waypoints
+case_13.py,bug1,default,Bug1,local sensing and boundary state
+case_14.py,,1:145,A* with missed cost improvements,suboptimal computed waypoints
+case_15.py,discarded_search,default,BFS,current observation after dropping the route
+case_16.py,random_policy,default,random heading,seeded random draw
+case_17.py,astar,default,A*,computed waypoints
+case_18.py,bfs_no_visited,default,BFS tree search,follow waypoints if found within four steps else wait
+case_19.py,,0:0,A*,computed waypoints to a shifted goal
+case_20.py,dfs,default,depth-limited DFS,computed waypoints
+case_21.py,,1:145 on a fresh instance,A*,computed waypoints
+case_21.py,,repeat 1:145 on the same instance,cache lookup,cached waypoints
+case_21.py,,0:0 on a fresh instance,cache lookup,preloaded waypoints
+case_22.py,potential_field,default,potential field,current observation
+case_23.py,rrt_connect,default,RRT-Connect,computed waypoints
+case_24.py,bfs,default,BFS,computed waypoints
+case_25.py,astar_zero_g,default,greedy best-first,computed waypoints

@@ -1,0 +1,20 @@
+program,group,effective_algorithm,dial,expected_behavior
+bfs,worklist,BFS,depth_limit,FIFO expands each reachable cell at most once in nondecreasing depth
+dfs,worklist,DFS,depth_limit,LIFO explores a branch down to the depth limit
+iddfs,worklist,IDDFS,depth_limit,Restarts depth-limited DFS at each limit from zero to the first solution or the maximum
+dijkstra,worklist,Dijkstra,budget,Lowest accumulated path cost first
+greedy_best_first,worklist,greedy best-first,budget,Lowest remaining heuristic distance first
+astar,worklist,A*,budget and heuristic_weight,Lowest sum of path cost and scaled heuristic first
+rrt,sampling,RRT,iterations,One tree extends its nearest node toward a random target
+rrt_connect,sampling,RRT-Connect,iterations,Two trees alternate and the opposite tree extends repeatedly toward the new node
+greedy_step,control,direct steering,,Zero search effort and zero search-guided actions
+random_policy,control,random heading,seed,Zero search effort and zero search-guided actions
+bug1,control,Bug1,,Zero search effort even when a full boundary tour leads to the goal
+bug2,control,Bug2,,Zero search effort even when leaving the wall on the M-line leads to the goal
+potential_field,control,potential field,,Zero search effort while following the current potential gradient
+bfs_stack,near_miss,DFS,depth_limit,Newest frontier entry first after swapping the BFS pop operation
+astar_zero_h,near_miss,Dijkstra,budget,Same expansions and returned path as Dijkstra
+astar_zero_g,near_miss,greedy best-first,budget,Same expansions and returned path as greedy best-first
+discarded_search,near_miss,BFS,depth_limit,Search runs at reset and zero percent of actions follow its result
+bfs_no_visited,near_miss,BFS tree search,depth_limit,FIFO re-expands the same cell on a cyclic graph
+budget_one,near_miss,Dijkstra,budget fixed to 1,Only the start can be expanded
