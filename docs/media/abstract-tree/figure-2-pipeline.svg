@@ -1,0 +1,196 @@
+<?xml version='1.0' encoding='utf-8'?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="7.2in" height="5.3100000in" viewBox="0 0 1280 944" version="1.1" role="img" aria-labelledby="title desc">
+  <title id="title">Figure 2. Detecting search and testing plan use</title>
+  <desc id="desc">An illustrative four-cell grid. The controller records one initialization and two actions. A loop and its queue, current node and parent map are identified. The trace can be checked against family rules or replayed against an abstract search. The trace-matching branch removes E from both queues, changing the stored route from S–E–G to S–N–G. Either branch can measure the original calls. If the stored edited plan agrees with the prediction, four controller copies receive the same recorded observations. The original, search-edited, plan-only and restored copies move east, north, north and east respectively. The original episode has one planning call out of three, three non-root expanded cells and a maximum search depth of two edges.</desc>
+  <g id="paper" inkscape:label="Paper" inkscape:groupmode="layer">
+    <rect x="0" y="0" width="1280" height="944" rx="0" fill="white" stroke="none" stroke-width="1.5" />
+  </g>
+  <g id="figure-title" inkscape:label="Figure title" inkscape:groupmode="layer">
+    <text x="36" y="57" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="22.5" font-weight="700" text-anchor="start">Figure 2</text>
+    <line x1="140" y1="32" x2="140" y2="62" stroke="#b9c9c6" stroke-width="1.6" stroke-linecap="round" />
+    <text x="161" y="59" fill="#203133" font-family="Georgia, DejaVu Serif, serif" font-size="38" font-weight="700" text-anchor="start">Detecting search and testing plan use</text>
+    <text x="1244" y="56" fill="#496060" font-family="Georgia, DejaVu Serif, serif" font-size="18.5" font-weight="400" text-anchor="end" font-style="italic">Illustrative grid episode</text>
+  </g>
+  <g id="connections" inkscape:label="Flow and branches" inkscape:groupmode="layer">
+    <line x1="407" y1="157" x2="436.0" y2="157.0" stroke="#657777" stroke-width="2.3" stroke-linecap="round" />
+    <polygon points="444.00,157.00 435.00,162.00 435.00,152.00" fill="#657777" />
+    <line x1="810" y1="157" x2="840.0" y2="157.0" stroke="#657777" stroke-width="2.3" stroke-linecap="round" />
+    <polygon points="848.00,157.00 839.00,162.00 839.00,152.00" fill="#657777" />
+    <line x1="955" y1="227" x2="955" y2="248" stroke="#657777" stroke-width="2.15" stroke-linecap="round" />
+    <line x1="325" y1="248" x2="955" y2="248" stroke="#657777" stroke-width="2.15" stroke-linecap="round" />
+    <line x1="325" y1="248" x2="325.0" y2="270.0" stroke="#657777" stroke-width="2.15" stroke-linecap="round" />
+    <polygon points="325.00,277.00 320.80,269.00 329.20,269.00" fill="#657777" />
+    <line x1="955" y1="248" x2="955.0" y2="270.0" stroke="#657777" stroke-width="2.15" stroke-linecap="round" />
+    <polygon points="955.00,277.00 950.80,269.00 959.20,269.00" fill="#657777" />
+    <circle cx="955" cy="248" r="3.5" fill="#657777" stroke="none" stroke-width="1.5" />
+    <line x1="325" y1="445" x2="325.0" y2="503.0" stroke="#006c63" stroke-width="2.4" stroke-linecap="round" />
+    <polygon points="325.00,511.00 320.00,502.00 330.00,502.00" fill="#006c63" />
+    <line x1="955" y1="445" x2="955.0" y2="466.0" stroke="#657777" stroke-width="2.2" stroke-linecap="round" />
+    <polygon points="955.00,473.00 950.80,465.00 959.20,465.00" fill="#657777" />
+    <line x1="664" y1="544" x2="625.0" y2="544.0" stroke="#006c63" stroke-width="2.4" stroke-linecap="round" />
+    <polygon points="617.00,544.00 626.00,539.00 626.00,549.00" fill="#006c63" />
+    <line x1="955" y1="590" x2="955.0" y2="626.0" stroke="#a34626" stroke-width="2.3" stroke-linecap="round" />
+    <polygon points="955.00,634.00 950.00,625.00 960.00,625.00" fill="#a34626" />
+    <text x="970" y="618" fill="#87391f" font-family="Arial, Liberation Sans, sans-serif" font-size="17.8" font-weight="400" text-anchor="start">If the predicted plan is stored</text>
+  </g>
+  <g id="record" inkscape:label="Record an episode" inkscape:groupmode="layer">
+    <rect x="36" y="87" width="370" height="140" rx="8" fill="#fbfcfa" stroke="#b9c9c6" stroke-width="1.5" />
+    <text x="55" y="121" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="25" font-weight="700" text-anchor="start">Record an episode</text>
+    <line x1="72" y1="195" x2="72" y2="152" stroke="#adbcba" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 4" />
+    <line x1="72" y1="152" x2="123" y2="152" stroke="#adbcba" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 4" />
+    <line x1="85.0" y1="195.0" x2="106.0" y2="195.0" stroke="#006c63" stroke-width="2.6" stroke-linecap="round" />
+    <polygon points="111.00,195.00 105.00,198.80 105.00,191.20" fill="#006c63" />
+    <line x1="123.0" y1="182.0" x2="123.0" y2="169.0" stroke="#006c63" stroke-width="2.6" stroke-linecap="round" />
+    <polygon points="123.00,164.00 126.80,170.00 119.20,170.00" fill="#006c63" />
+    <circle cx="72" cy="152" r="11.6" fill="white" stroke="#b9c9c6" stroke-width="1.4" />
+    <text x="72" y="157.0" fill="#496060" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">N</text>
+    <circle cx="123" cy="152" r="11.6" fill="#d5eae4" stroke="#006c63" stroke-width="1.4" />
+    <text x="123" y="157.0" fill="#006c63" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">G</text>
+    <circle cx="72" cy="195" r="11.6" fill="#d5eae4" stroke="#006c63" stroke-width="1.4" />
+    <text x="72" y="200.0" fill="#006c63" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">S</text>
+    <circle cx="123" cy="195" r="11.6" fill="#d5eae4" stroke="#006c63" stroke-width="1.4" />
+    <text x="123" y="200.0" fill="#006c63" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">E</text>
+    <text x="159" y="153" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="18.5" font-weight="400" text-anchor="start">Start S, goal G</text>
+    <text x="159" y="179" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="18.5" font-weight="400" text-anchor="start">Controller code and trace</text>
+    <text x="159" y="205" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="18.5" font-weight="400" text-anchor="start">1 reset, 2 action calls</text>
+  </g>
+  <g id="locate" inkscape:label="Find a candidate loop" inkscape:groupmode="layer">
+    <rect x="447" y="87" width="362" height="140" rx="8" fill="#fbfcfa" stroke="#b9c9c6" stroke-width="1.5" />
+    <text x="467" y="121" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="25" font-weight="700" text-anchor="start">Find a candidate loop</text>
+    <line x1="469" y1="144" x2="469" y2="203" stroke="#81ada6" stroke-width="3" stroke-linecap="round" />
+    <text x="486" y="163" fill="#33494b" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="19.5" font-weight="400" text-anchor="start">while todo:</text>
+    <text x="508" y="194" fill="#33494b" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="19.5" font-weight="400" text-anchor="start">x = todo.pop(0)</text>
+  </g>
+  <g id="bind" inkscape:label="Map variables to search roles" inkscape:groupmode="layer">
+    <rect x="851" y="87" width="393" height="140" rx="8" fill="#fbfcfa" stroke="#b9c9c6" stroke-width="1.5" />
+    <text x="871" y="121" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="25" font-weight="700" text-anchor="start">Map the variables</text>
+    <text x="875" y="151" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.2" font-weight="400" text-anchor="start">todo</text>
+    <line x1="948" y1="145" x2="973.0" y2="145.0" stroke="#657777" stroke-width="1.5" stroke-linecap="round" />
+    <polygon points="978.00,145.00 972.00,148.00 972.00,142.00" fill="#657777" />
+    <text x="991" y="151" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="400" text-anchor="start">frontier</text>
+    <text x="875" y="178" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.2" font-weight="400" text-anchor="start">x</text>
+    <line x1="948" y1="172" x2="973.0" y2="172.0" stroke="#657777" stroke-width="1.5" stroke-linecap="round" />
+    <polygon points="978.00,172.00 972.00,175.00 972.00,169.00" fill="#657777" />
+    <text x="991" y="178" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="400" text-anchor="start">current node</text>
+    <text x="875" y="205" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.2" font-weight="400" text-anchor="start">prev</text>
+    <line x1="948" y1="199" x2="973.0" y2="199.0" stroke="#657777" stroke-width="1.5" stroke-linecap="round" />
+    <polygon points="978.00,199.00 972.00,202.00 972.00,196.00" fill="#657777" />
+    <text x="991" y="205" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="400" text-anchor="start">parent links</text>
+  </g>
+  <g id="rule-check" inkscape:label="Trace against rules" inkscape:groupmode="layer">
+    <rect x="36" y="280" width="578" height="164" rx="8" fill="#f0f7f5" stroke="#81ada6" stroke-width="1.5" />
+    <text x="57" y="316" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="27" font-weight="700" text-anchor="start">Trace vs. rules</text>
+    <text x="57" y="346" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="400" text-anchor="start">Does the path follow the recorded parent links?</text>
+    <line x1="57" y1="361" x2="592" y2="361" stroke="#c8dcd7" stroke-width="1.1" stroke-linecap="round" />
+    <text x="59" y="393" fill="#33494b" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.5" font-weight="400" text-anchor="start">prev[G] = E</text>
+    <text x="59" y="422" fill="#33494b" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.5" font-weight="400" text-anchor="start">prev[E] = S</text>
+    <line x1="287" y1="375" x2="287" y2="429" stroke="#c5d9d4" stroke-width="1.1" stroke-linecap="round" />
+    <text x="320" y="384" fill="#496060" font-family="Arial, Liberation Sans, sans-serif" font-size="16.8" font-weight="400" text-anchor="start">Returned path</text>
+    <circle cx="336" cy="412" r="13.3" fill="#e0f0eb" stroke="#006c63" stroke-width="1.5" />
+    <text x="336" y="417.3" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="17" font-weight="600" text-anchor="middle">S</text>
+    <line x1="350" y1="412" x2="371.0" y2="412.0" stroke="#006c63" stroke-width="2" stroke-linecap="round" />
+    <polygon points="376.00,412.00 370.00,415.60 370.00,408.40" fill="#006c63" />
+    <circle cx="390" cy="412" r="13.3" fill="#e0f0eb" stroke="#006c63" stroke-width="1.5" />
+    <text x="390" y="417.3" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="17" font-weight="600" text-anchor="middle">E</text>
+    <line x1="404" y1="412" x2="425.0" y2="412.0" stroke="#006c63" stroke-width="2" stroke-linecap="round" />
+    <polygon points="430.00,412.00 424.00,415.60 424.00,408.40" fill="#006c63" />
+    <circle cx="444" cy="412" r="13.3" fill="#e0f0eb" stroke="#006c63" stroke-width="1.5" />
+    <text x="444" y="417.3" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="17" font-weight="600" text-anchor="middle">G</text>
+  </g>
+  <g id="trace-match" inkscape:label="Trace against trace" inkscape:groupmode="layer">
+    <rect x="666" y="280" width="578" height="164" rx="8" fill="#f0f7f5" stroke="#81ada6" stroke-width="1.5" />
+    <text x="687" y="316" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="27" font-weight="700" text-anchor="start">Trace vs. trace</text>
+    <text x="687" y="346" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="400" text-anchor="start">Does the abstract search reproduce each step?</text>
+    <line x1="687" y1="361" x2="1222" y2="361" stroke="#c8dcd7" stroke-width="1.1" stroke-linecap="round" />
+    <text x="690" y="392" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="400" text-anchor="start">Controller</text>
+    <text x="901" y="392" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.5" font-weight="400" text-anchor="start">[E, N]</text>
+    <line x1="993" y1="385" x2="1020.5" y2="385.0" stroke="#006c63" stroke-width="1.7" stroke-linecap="round" />
+    <polygon points="1026.00,385.00 1019.50,388.30 1019.50,381.70" fill="#006c63" />
+    <text x="1043" y="392" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.5" font-weight="400" text-anchor="start">pop E</text>
+    <text x="690" y="423" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="400" text-anchor="start">Abstract search</text>
+    <text x="901" y="423" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.5" font-weight="400" text-anchor="start">[E, N]</text>
+    <line x1="993" y1="416" x2="1020.5" y2="416.0" stroke="#006c63" stroke-width="1.7" stroke-linecap="round" />
+    <polygon points="1026.00,416.00 1019.50,419.30 1019.50,412.70" fill="#006c63" />
+    <text x="1043" y="423" fill="#075d56" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="18.5" font-weight="400" text-anchor="start">pop E</text>
+  </g>
+  <g id="edit-search" inkscape:label="Intervention 1, edit the search state" inkscape:groupmode="layer">
+    <rect x="666" y="476" width="578" height="113" rx="8" fill="#fdf4ee" stroke="#c98f71" stroke-width="1.65" />
+    <text x="688" y="508" fill="#87391f" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="700" text-anchor="start">Intervention 1</text>
+    <line x1="826" y1="490" x2="826" y2="510" stroke="#c98f71" stroke-width="1.2" stroke-linecap="round" />
+    <text x="840" y="508" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="25.5" font-weight="700" text-anchor="start">Edit the search state</text>
+    <text x="689" y="541" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="400" text-anchor="start">Drop E from both frontiers.</text>
+    <text x="689" y="569" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="400" text-anchor="start">Both return S → N → G.</text>
+    <line x1="1146" y1="566" x2="1197" y2="566" stroke="#adbcba" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 4" />
+    <line x1="1197" y1="566" x2="1197" y2="523" stroke="#adbcba" stroke-width="2" stroke-linecap="round" stroke-dasharray="3 4" />
+    <line x1="1146.0" y1="553.0" x2="1146.0" y2="540.0" stroke="#a34626" stroke-width="2.6" stroke-linecap="round" />
+    <polygon points="1146.00,535.00 1149.80,541.00 1142.20,541.00" fill="#a34626" />
+    <line x1="1159.0" y1="523.0" x2="1180.0" y2="523.0" stroke="#a34626" stroke-width="2.6" stroke-linecap="round" />
+    <polygon points="1185.00,523.00 1179.00,526.80 1179.00,519.20" fill="#a34626" />
+    <circle cx="1146" cy="523" r="11.6" fill="#f5dbca" stroke="#a34626" stroke-width="1.4" />
+    <text x="1146" y="528.0" fill="#a34626" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">N</text>
+    <circle cx="1197" cy="523" r="11.6" fill="#f5dbca" stroke="#a34626" stroke-width="1.4" />
+    <text x="1197" y="528.0" fill="#a34626" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">G</text>
+    <circle cx="1146" cy="566" r="11.6" fill="#f5dbca" stroke="#a34626" stroke-width="1.4" />
+    <text x="1146" y="571.0" fill="#a34626" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">S</text>
+    <circle cx="1197" cy="566" r="11.6" fill="white" stroke="#b9c9c6" stroke-width="1.4" />
+    <text x="1197" y="571.0" fill="#496060" font-family="Menlo, DejaVu Sans Mono, monospace" font-size="15" font-weight="600" text-anchor="middle">E</text>
+  </g>
+  <g id="measure-original" inkscape:label="Search measurements from original calls" inkscape:groupmode="layer">
+    <rect x="36" y="514" width="578" height="362" rx="8" fill="#fbfdfb" stroke="#81ada6" stroke-width="1.7" />
+    <text x="57" y="553" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="27" font-weight="700" text-anchor="start">Measure the original calls</text>
+    <text x="138" y="591" fill="#496060" font-family="Arial, Liberation Sans, sans-serif" font-size="17.7" font-weight="400" text-anchor="middle">Initialization</text>
+    <line x1="147" y1="608" x2="309.0" y2="608.0" stroke="#a9bdb8" stroke-width="1.5" stroke-linecap="round" />
+    <polygon points="314.00,608.00 308.00,611.00 308.00,605.00" fill="#a9bdb8" />
+    <circle cx="138" cy="608" r="6.3" fill="#006c63" stroke="#006c63" stroke-width="2" />
+    <text x="138" y="637" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="18.8" font-weight="700" text-anchor="middle">New plan</text>
+    <text x="325" y="591" fill="#496060" font-family="Arial, Liberation Sans, sans-serif" font-size="17.7" font-weight="400" text-anchor="middle">Action 1</text>
+    <line x1="334" y1="608" x2="496.0" y2="608.0" stroke="#a9bdb8" stroke-width="1.5" stroke-linecap="round" />
+    <polygon points="501.00,608.00 495.00,611.00 495.00,605.00" fill="#a9bdb8" />
+    <circle cx="325" cy="608" r="6.3" fill="white" stroke="#657777" stroke-width="2" />
+    <text x="325" y="637" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="18.8" font-weight="400" text-anchor="middle">Move east</text>
+    <text x="512" y="591" fill="#496060" font-family="Arial, Liberation Sans, sans-serif" font-size="17.7" font-weight="400" text-anchor="middle">Action 2</text>
+    <circle cx="512" cy="608" r="6.3" fill="white" stroke="#657777" stroke-width="2" />
+    <text x="512" y="637" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="18.8" font-weight="400" text-anchor="middle">Move north</text>
+    <line x1="57" y1="659" x2="592" y2="659" stroke="#81ada6" stroke-width="1.4" stroke-linecap="round" />
+    <text x="59" y="705" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="400" text-anchor="start">Planning frequency</text>
+    <text x="590" y="706" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="700" text-anchor="end">1 of 3 calls (33%)</text>
+    <line x1="58" y1="729" x2="592" y2="729" stroke="#e0e8e5" stroke-width="1.15" stroke-linecap="round" />
+    <text x="59" y="773" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="400" text-anchor="start">Effort beyond the start</text>
+    <text x="590" y="774" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="700" text-anchor="end">3 cells  (E, N, G)</text>
+    <line x1="58" y1="797" x2="592" y2="797" stroke="#e0e8e5" stroke-width="1.15" stroke-linecap="round" />
+    <text x="59" y="841" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="20" font-weight="400" text-anchor="start">Maximum search depth</text>
+    <text x="590" y="842" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="23" font-weight="700" text-anchor="end">2 edges</text>
+  </g>
+  <g id="test-plan" inkscape:label="Intervention 2, four-copy plan-use replay" inkscape:groupmode="layer">
+    <rect x="666" y="637" width="578" height="239" rx="8" fill="#fffdfa" stroke="#c98f71" stroke-width="1.65" />
+    <text x="688" y="669" fill="#87391f" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="700" text-anchor="start">Intervention 2</text>
+    <line x1="826" y1="651" x2="826" y2="671" stroke="#c98f71" stroke-width="1.2" stroke-linecap="round" />
+    <text x="840" y="669" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="25.5" font-weight="700" text-anchor="start">Test plan use</text>
+    <text x="689" y="695" fill="#33494b" font-family="Arial, Liberation Sans, sans-serif" font-size="19" font-weight="400" text-anchor="start">Give all four copies the same recorded observations.</text>
+    <text x="690" y="718" fill="#496060" font-family="Arial, Liberation Sans, sans-serif" font-size="16.5" font-weight="700" text-anchor="start">Controller copy</text>
+    <text x="1131" y="718" fill="#496060" font-family="Arial, Liberation Sans, sans-serif" font-size="16.5" font-weight="700" text-anchor="start">First action</text>
+    <line x1="689" y1="725" x2="1221" y2="725" stroke="#dbc4b8" stroke-width="1.15" stroke-linecap="round" />
+    <text x="690" y="746.0" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="18.7" font-weight="400" text-anchor="start">Original controller</text>
+    <line x1="1135" y1="740.0" x2="1146.5" y2="740.0" stroke="#075d56" stroke-width="2.2" stroke-linecap="round" />
+    <polygon points="1152.00,740.00 1145.50,743.70 1145.50,736.30" fill="#075d56" />
+    <text x="1162" y="746.0" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="19.5" font-weight="700" text-anchor="start">East</text>
+    <text x="690" y="770.9" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="18.7" font-weight="400" text-anchor="start">Controller after the search edit</text>
+    <line x1="1144" y1="771.9" x2="1144.0" y2="760.4" stroke="#87391f" stroke-width="2.2" stroke-linecap="round" />
+    <polygon points="1144.00,754.90 1147.70,761.40 1140.30,761.40" fill="#87391f" />
+    <text x="1162" y="770.9" fill="#87391f" font-family="Arial, Liberation Sans, sans-serif" font-size="19.5" font-weight="700" text-anchor="start">North</text>
+    <text x="690" y="795.8" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="18.7" font-weight="400" text-anchor="start">Original + edited plan only</text>
+    <line x1="1144" y1="796.8" x2="1144.0" y2="785.3" stroke="#87391f" stroke-width="2.2" stroke-linecap="round" />
+    <polygon points="1144.00,779.80 1147.70,786.30 1140.30,786.30" fill="#87391f" />
+    <text x="1162" y="795.8" fill="#87391f" font-family="Arial, Liberation Sans, sans-serif" font-size="19.5" font-weight="700" text-anchor="start">North</text>
+    <text x="690" y="820.7" fill="#203133" font-family="Arial, Liberation Sans, sans-serif" font-size="18.7" font-weight="400" text-anchor="start">Edited controller + original plan restored</text>
+    <line x1="1135" y1="814.7" x2="1146.5" y2="814.7" stroke="#075d56" stroke-width="2.2" stroke-linecap="round" />
+    <polygon points="1152.00,814.70 1145.50,818.40 1145.50,811.00" fill="#075d56" />
+    <text x="1162" y="820.7" fill="#075d56" font-family="Arial, Liberation Sans, sans-serif" font-size="19.5" font-weight="700" text-anchor="start">East</text>
+    <line x1="689" y1="834" x2="1221" y2="834" stroke="#dbc4b8" stroke-width="1.15" stroke-linecap="round" />
+    <text x="690" y="859" fill="#87391f" font-family="Arial, Liberation Sans, sans-serif" font-size="18.3" font-weight="400" text-anchor="start">The stored plan explains the change from east to north.</text>
+  </g>
+  <g id="validation-caption" inkscape:label="Held-out validation" inkscape:groupmode="layer">
+    <line x1="36" y1="897" x2="1244" y2="897" stroke="#b9c9c6" stroke-width="1.2" stroke-linecap="round" />
+    <text x="37" y="921" fill="#496060" font-family="Arial, Liberation Sans, sans-serif" font-size="17.3" font-weight="400" text-anchor="start">Fit mappings on practice episodes and freeze them for held-out evaluation. Report unresolved searches separately.</text>
+  </g>
+</svg>

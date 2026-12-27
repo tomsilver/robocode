@@ -1,8 +1,8 @@
 # Planningness scorer status
 
-The original scorer review was on 27 November 2026. The RRT and RRT-Connect Check 2 results below were verified on 22 December 2026. “The abstract tree plan” here means the method described in [abstract-tree-analyzer.md](abstract-tree-analyzer.md), especially its formal model and method-comparison table.
+The original scorer review was on 27 November 2026. The linked RRT experiments from 22 December 2026 used the earlier paired-execution protocol. “The abstract tree plan” here means the method described in [abstract-tree-analyzer.md](abstract-tree-analyzer.md), especially its formal model and method-comparison table.
 
-The analyzer tests whether pieces of a policy behave like search, measures their effort, and separately tests whether search results affect actions. Check 2 tests surviving explanations against executed environment transitions and the native task goal. Built-in adapters cover grid searches, single-tree RRT and RRT-Connect with identifiable steering and controller outputs. Domains can declare other projections and action models. [Method and verified examples](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
+The analyzer tests whether a policy performs search, measures its effort and separately tests whether its result affects actions. Check 2 requires a matching root, one real segment per abstract action and a search goal that corresponds to the task's goal. [Method](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
 
 Cross-call attribution and RRT support extend the original best-first-search formulation. Explanation proposals come from enumeration and numerical fitting; the method's agent proposer is not implemented.
 
@@ -13,13 +13,13 @@ Cross-call attribution and RRT support extend the original best-first-search for
 3. **Intervene, select, and freeze.** Grid probes drop/clear frontier entries, raise costs, or induce detours. RRT probes move a tree node. Reject explanations that fail the checks; select the survivor with greatest development mean effort per run. Freeze explanations and plan-readout rules before held-out execution. Default limits include 6,000 candidates and eight probed runs per part per episode. [Grid checks](../src/robocode/planning_explanations/search/policy_verify.py), [RRT checks](../src/robocode/planning_explanations/search/policy_rrt_plans.py)
 4. **Validate and test use.** Repeat matching and sampled probes on held-out episodes without refitting. For cached plans, compare four policy copies: ordinary, search-edited, changed-plan-only, and search-edited with the original plan restored. A witness requires the plan to carry the action change; replays last at most 32 action calls on the ordinary observations. [Causal checks](../src/robocode/planning_explanations/search/policy_causality.py)
 
-**Single-tree RRT.** The physical replay fits the same root, action-witness and native-task criteria as the grid replay. It generates steering proposals inside the original sampling loop. In DiscWorld both routes solved on both held-out layouts. Reflecting the waypoints around the correct starting position failed the native task on the three-obstacle layout. [Method and walkthrough](trace-and-intervention-pipeline.md#single-tree-rrt)
+**Single-tree RRT.** A nonempty simulator segment must realize a newly admitted directed edge. A missing abstract goal binding leaves the interpretation unresolved.
 
-**RRT-Connect.** The same Check 2 regenerated both trees and executed their joined route on two held-out DiscWorld layouts. The original and candidate solved at 53 and 72 steps. A reflected coordinate map preserved the tree meeting and failed the native task at the 420-step horizon. The same checker passed a zero-passage KinDER Motion2D instance, with both executions solving at step 72. An explicit full-configuration rule also passed on a four-axis test domain. The archived KinDER pose and arm planners still need verified observation, steering and controller-output bindings. [Walkthrough and coverage](trace-and-intervention-pipeline.md#rrt-connect)
+**RRT-Connect.** A physical segment can witness a newly admitted edge in either tree, facing away from the start or toward the opposing root. A connected path is unnecessary for that witness.
 
-**Check 2 goal decision.** Use paired task success as the practical goal criterion. On the one-obstacle KinDER A* example the original and substituted plans both solved at step 232 in development and step 143 on held-out seed 100. The paper should describe this as an execution result with the original controller. Stronger pointwise goal equivalence remains a separate research question. [Assumption A29](abstract-tree-analyzer.md#environment-grounding) · [Recorded verdicts](../outputs/check2-general-example/clutteredretrieval2d/report.md#environment-grounding)
+**Check 2 goal agreement.** For a point-target task the search goal must equal the projected task target on each planning call. For a predicate task the abstract and native goal labels must agree on observed states. Either form of goal agreement can be checked in an episode that ends short of the goal. [Assumption A29](abstract-tree-analyzer.md#environment-grounding)
 
-For searches that return alternatives, Check 2 can pass the regenerated result to the policy's own destination selector. In the one-obstacle held-out episode, the reachability search and its replay led to the same approach spot in cell `(14, 39)`. Both solved. On the three-obstacle episode, reproducing the spot still left the task unsolved. [Spot selection by episode](../outputs/check2-general-example/clutteredretrieval2d/report.md#spot-selection-by-episode)
+In the KinDER reachability example the search exhausts its frontier and exposes four witnessed moves. Its explanation has no goal predicate, so Check 2 is unresolved. The carry search has a goal cell. A witnessed disagreement with the simulator task predicate rejects that interpretation. [KinDER regression](../tests/planning_explanations/test_search_policy.py)
 
 **What the score means**
 
@@ -40,7 +40,7 @@ For a grid run, `M = max(distinct expanded cells − 1, 0)`. For RRT, `M = nodes
 | Development proposals, frozen explanations, held-out checks and interventions | Implemented, with bounded candidate and probe budgets. |
 | Abstract execution predicts the next state independently | Mostly true for grids; legacy tagged-heap tie handling reads the next snapshot. RRT conditions on observed targets, growth/blocking outcomes, and partial-step endpoints. |
 | Predict the policy’s output | Full grid-path readouts predict the edited plan. Smoothed grid and RRT readouts only constrain it to the edited tree path, then use the observed plan in mediation tests. |
-| Environment consistency | Tests each invocation root, native task success of the original and substituted plans under the same controller, and one executed witness per abstract action across runs. Missing interpretations or missing witnesses leave a candidate unresolved. |
+| Environment consistency | Checks the root and task goal at the planner's abstraction and requires one executed witness per action across runs of each frozen explanation. |
 | Explicit reactive explanation | Missing. “No search” uses bounded worklist heuristics; recursive DFS without backtracking and some hidden deterministic worklists can still receive false zeros. |
 | Method’s single planningness score | Adapted into separate effort and use metrics; explanations are selected per part, and RRT uses a different effort unit. |
 
@@ -50,8 +50,11 @@ The implementation evidence is in [grid replay](../src/robocode/planning_explana
 
 1. **Complete the validity contract.** Extend automatic physical interpretation to more representation families and remove tie peeking. Explicitly distinguish fully predictive explanations from RRT’s conditional replay and partial plan readouts.
 2. **Broaden causal coverage:** support plans with four or more coordinates, choices between candidate plans, and effects beyond cached planar movement. The current plan reader accepts only 2-D points and 3-D poses; unsupported plans can therefore show zero followed-plan share despite real planning.
+
+   - [ ] **Test plan use across search retries.** On the three held-out IDDFS seeds, all 19 edits to individual DFS passes left the final stored route identical. Try a different neighbor order across all retries in one planning call, with the same start, goal, and obstacles. If this produces a different route, use the existing plan-only and restoration checks to test whether it caused a different action. Attribute a witness to the whole call. If every edit yields the original route, keep plan use unresolved.
+
 3. **Broaden search coverage:** handle opaque tree objects, hidden deterministic worklists, recursive search, library internals, changing RRT parameters, and connect phases with different step rules. Add domain adapters beyond the existing planar environment assumptions.
 4. **Strengthen evaluation:** replace the three default held-out episodes with the proposed independent, stratified suite; the existing design document records author exposure to one current seed. Increase probe coverage and report uncertainty. Keep grid and RRT effort separate when comparing policies.
 5. **Synchronize documentation.** Update historical scope statements when the supported representations and environmental assumptions change.
 
-The [KinDER regression](../tests/planning_explanations/test_search_policy.py) checks the paired goal outcomes, input roots and four move witnesses. The [grounding tests](../tests/planning_explanations/test_policy_grounding.py) also exercise an unsuccessful substituted plan and an unavailable substitution.
+The [grounding tests](../tests/planning_explanations/test_policy_grounding.py) exercise goal disagreement, multi-step action witnesses, separate trials and missing evidence.

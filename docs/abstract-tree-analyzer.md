@@ -373,7 +373,7 @@ M(r) = N(r) - 1, \qquad D = \{\, k : M(r) \ge 1 \text{ for some run } r \text{ i
 \text{squares}(k) = \sum_{r \in k,\ M(r) \ge 1} M(r), \qquad \text{prev\_planning\_score} = \frac{1}{T+1} \sum_{k \in D} \text{squares}(k) = \text{planning rate} \times \overline{\text{squares}}
 ```
 
-The start square is subtracted once per search, because every search starts afresh. A run with M(r) = 0 is a **stuck search**: it never left its start square, and it is not planning. D holds the **searching decisions**. The floor of a decision multiplies each run's squares by the area of one of its squares, read from the part's plan read-out (metres between two neighbouring squares).
+The start square is subtracted once per search, because every search starts afresh. A run with M(r) = 0 is a **stuck search**: it never left its start square, and it is not planning. D holds the **searching decisions**. For each run, multiply its cell count by the area of one cell in its frozen physical grid. Sum those areas for the decision. If any contributing run lacks a physical grid, report the cell counts and leave the floor area unknown.
 
 ```math
 \text{followed-plan share} \in \Big[\frac{W}{T},\ \frac{W + U + L}{T}\Big], \qquad \text{searched share} = \frac{S}{T}
@@ -518,16 +518,13 @@ These 29 assumptions describe the policies, experiment bounds and evidence used 
 
 - **A26.** A decision is one policy call, reset included. The start square is subtracted once per search, and a search that never leaves its start square is stuck, not planning. A call's searches are summed into one searching decision.
 - **A27.** Three held-out episodes, weighted equally, stand for the evaluation distribution.
-- **A28.** Square sizes are read from each part's plan read-out, as the distance between two neighbouring squares (Sol 0.05 m, Astra 0.025 m), and one robot step is 0.05 m.
+- **A28.** One cell's floor area in m² is the absolute determinant of the two axes of the part's frozen physical grid. The look-ahead calculation uses square widths of 0.05 m for Sol and 0.025 m for Astra and a maximum robot step of 0.05 m.
 
 ### Environment grounding
 
-- **A29.** For the practical Check 2 goal criterion, the original policy and the policy given the candidate's regenerated plan must both solve the same tested instance according to the native simulator. We hold the low-level controller, task and episode horizon fixed. Recovery and later replanning remain available. Different final cells are allowed. Equality of goal predicates on individual states and standalone plan execution are stronger claims. Check 2 additionally requires the mapped input root and one executed witness per abstract action. Unavailable execution evidence is unresolved, and the replay adds zero policy effort. [Method and KinDER example](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
-- **Post-search choice under A29.** If search returns alternatives, the explanation can reuse the policy's own selector. Supply the regenerated alternatives at the search exit, keeping the observation, episode seed and policy history matched. Let the selector choose again and the original controller execute the resulting route. Record the chosen spot and the native task outcome separately. A matched choice in an unsuccessful episode still fails the paired task criterion. [Method and seeded counterfactual](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
-
-- **Single-tree RRT under A29.** In planar configuration space, steering is one parameterized abstract action. One nonempty physical trajectory between the endpoints of an admitted, newly generated, nonzero edge witnesses it. The candidate supplies nearest-node selection and bounded steering. The policy supplies the sampler, collision and stopping checks, route readout and controller. Task success tests this composition on matched instances. [Method and verified example](trace-and-intervention-pipeline.md#single-tree-rrt)
-
-- **RRT-Connect under A29.** The candidate regenerates both trees under the frozen turn and steering rules. The opposite tree targets the admitted active tip. A joined route requires an accepted connection. Both halves use the same action schema, with a physical witness directed away from the start root or toward the goal-side root. The root comparison uses the start side fixed on development. The shared native task test and zero-cost accounting apply to the whole execution. [Assumptions and held-out controls](trace-and-intervention-pipeline.md#rrt-connect)
+- **A29.** The search root equals the projection of the planning input. Each abstract action has one real, nonempty trajectory segment whose projected endpoints satisfy its transition relation. Intervening physical states can take any values. For an explicit task target, the search goal equals the projection of that point. For a predicate task, the abstract and native goal labels agree at the planning input and on recorded simulator states. [Grounding method](trace-and-intervention-pipeline.md#6-check-2-tests-what-the-search-means-in-the-environment)
+- Different actions may use different trials. Evidence for one action stays inside a single trial. A missing witness or unavailable predicate leaves the interpretation unresolved. A conflicting root or goal label rejects it on that input. Witness probes add zero policy effort.
+- In RRT and RRT-Connect, a nonzero edge newly admitted by the Check 1 tree supplies the endpoints for the parameterized action `steer`. Its witness runs away from the start root or toward a goal-side root. A declared domain interpretation may provide its own projection and goal predicate.
 
 ## Relation to the planning-explanations method
 
@@ -543,7 +540,7 @@ The analyzer implements the method's first check (program consistency) with thre
 | Score = the largest valid explanation's mean of M | runs keep their M and the selection maximises development mean M. The method's per-call score is reported as prev\_planning\_score, with the start subtracted once per search. Because these policies plan once and follow the plan for many calls, a case the method leaves open, the headline splits it into planning rate and squares per searching decision | close |
 | A reactive baseline is itself an explanation (root plus one action leaf) | loops without an explanation count as zero only after the to-do-list test; no explicit baseline explanation | differs |
 | No valid explanation means “unestablished” | reported as unknown, with totals as lower bounds | matches |
-| Environment consistency: root = φ(s₀), one trajectory witness per abstract move (weak semantics), goal check | Tests the actual input root, native task success in both same-controller executions, and one executed multi-step witness per action across runs of a frozen candidate | general checker, built-in planar grid and domain-supplied interpretations |
+| Environment consistency: root = φ(s₀), one trajectory witness per abstract move (weak semantics), goal check | Tests the input root, the projected target or observed predicate labels according to the task, and one executed segment per action across runs of a frozen candidate | general checker, built-in grid, RRT and domain-supplied interpretations |
 | An agent proposes explanations | a grammar enumerates them and data fits their numbers; no language-model proposer | differs |
 
 ## Results so far
