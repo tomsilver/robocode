@@ -23,6 +23,8 @@ def main() -> None:
     real_run = subprocess.run
 
     def record_cli(args, **kwargs):
+        if "-p" not in args:
+            return real_run(args, check=kwargs.pop("check", False), **kwargs)
         args = list(args)
         if options.without_deny_flag:
             # The control differs only by removing the production deny-all flag.
@@ -53,7 +55,7 @@ def main() -> None:
     client = ClaudeCLIClient(
         DictConfig({"model": "claude-opus-5", "request_timeout_s": 120})
     )
-    with patch("robocode.utils.llm.cli_client.subprocess.run", record_cli):
+    with patch("prpl_agent_utils.completions.subprocess.run", record_cli):
         client.complete(
             [
                 {

@@ -152,7 +152,12 @@ class LLMGenPlanApproach(BaseApproach[_ObsType, _ActType]):
         sandbox_dir.mkdir(parents=True, exist_ok=True)
         approach_path = sandbox_dir / "approach.py"
         train_seeds = list(range(self._num_train_tasks))
-        self._generate_local(approach_path, sandbox_dir, train_seeds)
+        try:
+            self._generate_local(approach_path, sandbox_dir, train_seeds)
+        finally:
+            close = getattr(self._client, "close", None)
+            if close is not None:
+                close()
         self._load_generated(approach_path)
 
     def _generate_local(

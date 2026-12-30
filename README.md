@@ -48,6 +48,8 @@ This installs the core environment/agent stack. Optional extras in [pyproject.to
 
 ### Authentication and images
 
+GenPlan and best-of-K use the text-only client from [prpl-agent-utils](https://github.com/Princeton-Robot-Planning-and-Learning/prpl-mono/tree/ab875d8ce50aa1d1a610db141f0df267736ec46e/prpl-agent-utils) for `provider: cli`. It starts each sample in an empty directory with its own temporary Claude state and disables auto memory and tools. Follow-ups resume the sample by session ID. Use a Claude Code login or `CLAUDE_CODE_OAUTH_TOKEN` for this provider. Rebuild existing Docker images after updating the dependency lock.
+
 For login-based authentication, install the selected CLI on the host:
 
 ```bash
