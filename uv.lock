@@ -2261,7 +2261,7 @@ wheels = [
 [[package]]
 name = "prpl-agent-utils"
 version = "0.1.0"
-source = { git = "https://github.com/Princeton-Robot-Planning-and-Learning/prpl-mono.git?subdirectory=prpl-agent-utils&rev=ab875d8ce50aa1d1a610db141f0df267736ec46e#ab875d8ce50aa1d1a610db141f0df267736ec46e" }
+source = { git = "https://github.com/Princeton-Robot-Planning-and-Learning/prpl-mono.git?subdirectory=prpl-agent-utils&rev=3c9b372a73ac8471940498240e8a0f79dcffd904#3c9b372a73ac8471940498240e8a0f79dcffd904" }
 
 [[package]]
 name = "prpl-utils"
@@ -2945,7 +2945,7 @@ requires-dist = [
     { name = "pandas" },
     { name = "pandas-stubs" },
     { name = "pddlstream", marker = "extra == 'pddlstream'", git = "https://github.com/Princeton-Robot-Planning-and-Learning/pddlstream?rev=5919a844b8c947acdb49bedb6e8b2b93e6a70c0c" },
-    { name = "prpl-agent-utils", git = "https://github.com/Princeton-Robot-Planning-and-Learning/prpl-mono.git?subdirectory=prpl-agent-utils&rev=ab875d8ce50aa1d1a610db141f0df267736ec46e" },
+    { name = "prpl-agent-utils", git = "https://github.com/Princeton-Robot-Planning-and-Learning/prpl-mono.git?subdirectory=prpl-agent-utils&rev=3c9b372a73ac8471940498240e8a0f79dcffd904" },
     { name = "pybullet-arm64", specifier = ">=3.2.8" },
     { name = "pylint", marker = "extra == 'develop'", specifier = ">=2.14.5" },
     { name = "pytest", marker = "extra == 'develop'", specifier = ">=7.2.2,<9.1" },
