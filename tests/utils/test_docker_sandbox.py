@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -447,6 +448,22 @@ def test_docker_resume_persists_session_across_containers(
     fake = tmp_path / "fake_claude.sh"
     fake.write_text(_FAKE_DOCKER_CLAUDE)
     fake.chmod(0o755)
+    # Run the fake directly. Some images launch Claude unconditionally in
+    # their entrypoint, even when the supplied command is a test double.
+    offline = [
+        "--network",
+        "none",
+        "--entrypoint",
+        "/usr/bin/env",
+        "--user",
+        "node",
+        "-e",
+        "HOME=/home/node",
+    ]
+    monkeypatch.setattr(
+        "robocode.utils.docker_sandbox._build_docker_auth_args",
+        lambda _backend: nullcontext((offline, {})),
+    )
     monkeypatch.setenv("ROBOCODE_CLAUDE_CMD", "/sandbox/fake_claude.sh")
     monkeypatch.setattr(rate_limit.time, "sleep", lambda _s: None)
 

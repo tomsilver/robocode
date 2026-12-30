@@ -438,6 +438,10 @@ def run_genplan_in_docker(
         firewall_domains = firewall_domains_for_provider(
             completion_cfg["provider"], completion_cfg.get("base_url", "")
         )
+        # The mounted home is already a disposable credential copy. Keep token
+        # rotations there so the host retains them when this container exits.
+        if auth_backend == "claude" and "-v" in auth_args:
+            auth_args += ["-e", "PRPL_AGENT_CLAUDE_AUTH_DIR=/home/node/.claude"]
         docker_cmd = _docker_run_prefix(
             container_name,
             image,

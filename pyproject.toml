@@ -27,7 +27,7 @@ dependencies = [
    "mcp[cli]>=1.27,<2",
    "anthropic",
    "openai",
-   "tenacity",
+   "prpl-agent-utils @ git+https://github.com/Princeton-Robot-Planning-and-Learning/prpl-mono.git@3c9b372a73ac8471940498240e8a0f79dcffd904#subdirectory=prpl-agent-utils",
 ]
 
 [project.optional-dependencies]
